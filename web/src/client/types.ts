@@ -38,6 +38,8 @@ export type Defaults = {
   hdr: boolean;
   /** How the session travels: auto | udp | tcp (QUIC over TCP). */
   transport: string;
+  /** macOS client: swap Command and Control keys for this host. */
+  swap_cmd_ctrl?: boolean;
 };
 
 export type Host = {
@@ -72,6 +74,8 @@ export type ClientState = {
   decode: string;
   hosts: Host[];
   defaults: Defaults;
+  /** Host platform of this client app ('windows' when omitted). */
+  platform?: 'windows' | 'macos';
 };
 
 /** Where a connection attempt is. */

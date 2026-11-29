@@ -253,9 +253,15 @@
       <Switch bind:checked={d.mic} label="连接后打开麦克风" />
     </div>
     <div class="field">
-      <div class="text"><b>连接后捕获键盘</b><span>Win 键等组合键发给被控端；随时可用 Ctrl+Alt+Shift+Q 切换</span></div>
+      <div class="text"><b>连接后捕获键盘</b><span>{cs.platform === 'macos' ? 'Command+Tab 等组合键发给被控端；随时可用 Ctrl+Option+Shift+Q 切换' : 'Win 键等组合键发给被控端；随时可用 Ctrl+Alt+Shift+Q 切换'}</span></div>
       <Switch bind:checked={d.grab_keyboard} label="连接后捕获键盘" />
     </div>
+    {#if cs.platform === 'macos'}
+      <div class="field">
+        <div class="text"><b>互换 Command 与 Ctrl 键</b><span>连接 Windows 被控端时，把 Mac 的 Command 键映射为 Ctrl（方便 Cmd+C / Cmd+V）</span></div>
+        <Switch bind:checked={d.swap_cmd_ctrl} label="互换 Command 与 Ctrl 键" />
+      </div>
+    {/if}
     <div class="field"><div class="text"><b>连接后全屏</b></div><Switch bind:checked={d.fullscreen} label="连接后全屏" /></div>
     <div class="field">
       <div class="text"><b>被控端打印时</b><span>被控端选择“打印到 NyaRemoteControl 客户端”打印机时，内容以 PDF 发到本机（被控端需要安装“打印到客户端”组件）</span></div>
@@ -306,7 +312,7 @@
     <div class="field">
       <div class="text"><b>被控端编码器</b></div>
       <select class="input" bind:value={d.encoder} aria-label="被控端编码器">
-        <option value="auto">自动</option><option value="nvenc">NVIDIA NVENC</option><option value="qsv">Intel QSV</option><option value="amf">AMD AMF</option><option value="software">软件</option>
+        <option value="auto">自动</option><option value="nvenc">NVIDIA NVENC</option><option value="qsv">Intel QSV</option><option value="amf">AMD AMF</option><option value="videotoolbox">Apple VideoToolbox</option><option value="software">软件</option>
       </select>
     </div>
     <div class="field">
