@@ -15,7 +15,7 @@
   let saving = $state(false);
   let confirmUninstall = $state(false);
 
-  const encoderLabel: Record<string, string> = { auto: '自动', nvenc: 'NVIDIA NVENC', qsv: 'Intel QSV', amf: 'AMD AMF', software: '软件' };
+  const encoderLabel: Record<string, string> = { auto: '自动', nvenc: 'NVIDIA NVENC', qsv: 'Intel QSV', amf: 'AMD AMF', videotoolbox: 'Apple VideoToolbox', software: '软件' };
 
   async function save() {
     saving = true;
@@ -92,6 +92,12 @@
       <div class="text"><b>传输系统声音</b></div>
       <Switch bind:checked={c.audio} label="传输系统声音" />
     </div>
+    {#if snap.platform === 'macos'}
+      <div class="field">
+        <div class="text"><b>互换远程发来的 Ctrl 与 Command</b><span>开启后，别人用 Windows 电脑或手机控制这台 Mac 时，可直接按 Ctrl+C / Ctrl+V 复制粘贴</span></div>
+        <Switch bind:checked={() => !!c.swap_cmd_ctrl, (v) => (c.swap_cmd_ctrl = v)} label="互换远程发来的 Ctrl 与 Command" />
+      </div>
+    {/if}
   </div>
 
   <div class="card group">

@@ -7,7 +7,7 @@
   let list = $state<Component[] | null>(null);
   let install = $state<Install>(null);
   const running = $derived(!!install && !install.done);
-  const missing = $derived((list ?? []).filter((c) => !c.installed));
+  const missing = $derived((list ?? []).filter((c) => !c.installed && !c.unsupported));
   const icons: Record<string, string> = { vdd: 'monitor', cable: 'mic', vigem: 'game', usbip: 'usb', winfsp: 'folder', printer: 'doc' };
 
   async function detect() {
@@ -70,22 +70,35 @@
     <div class="loading"><span class="spinner"></span>正在检测…</div>
   {:else}
     {#each list as c (c.id)}
-      <div class="comp">
+      <div class="comp" class:unsupported={c.unsupported}>
         <div class="ic"><Icon name={icons[c.id] ?? 'puzzle'} size={20} /></div>
         <div class="grow">
-          <div class="title"><b>{c.name}</b>{#if c.installed}<span class="chip ok">已安装</span>{:else}<span class="chip">未安装</span>{/if}</div>
+          <div class="title">
+            <b>{c.name}</b>
+            {#if c.unsupported}
+              <span class="chip">macOS 暂不支持</span>
+            {:else if c.builtin && c.installed}
+              <span class="chip ok">已内置</span>
+            {:else if c.installed}
+              <span class="chip ok">已安装</span>
+            {:else}
+              <span class="chip">未安装</span>
+            {/if}
+          </div>
           <p>{c.purpose}</p>
           {#if c.status}<small class="state">{c.status}</small>{/if}
           <small>{c.product} · {c.note}</small>
         </div>
         <div class="acts">
-          {#if !c.installed}
+          {#if !c.installed && !c.unsupported}
             <button class="btn primary sm" onclick={() => start([c.id])} disabled={running}>安装</button>
           {/if}
           {#if c.id === 'cable' && c.installed}
             <button class="btn sm" onclick={() => call('open_sound_settings')}>声音设置</button>
           {/if}
-          <button class="btn sm ghost" onclick={() => call('open_url', { url: c.url })}><Icon name="external" size={14} />官网</button>
+          {#if c.url}
+            <button class="btn sm ghost" onclick={() => call('open_url', { url: c.url })}><Icon name="external" size={14} />官网</button>
+          {/if}
         </div>
       </div>
     {/each}
@@ -100,6 +113,7 @@
   .line.err, .line.err :global(svg) { color: var(--danger); }
   .line.warn, .line.warn :global(svg) { color: var(--warn); }
   .comp { display: flex; gap: 14px; padding: 16px 18px; align-items: flex-start; }
+  .comp.unsupported { opacity: 0.55; }
   .comp + .comp { border-top: 1px solid var(--line); }
   .ic { width: 40px; height: 40px; border-radius: 10px; background: var(--surface-2); display: grid; place-items: center; color: var(--text-2); flex: none; }
   .grow { flex: 1; min-width: 0; }

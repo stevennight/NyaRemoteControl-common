@@ -44,7 +44,7 @@
     <div class="big"><Icon name="power" size={22} /></div>
     <div class="grow">
       <b>允许别人远程控制这台电脑</b>
-      <span>开启后在后台安装 NyaRemoteControl 服务：开机自启，锁屏、登录界面和 UAC 弹窗也能操作。客户端第一次连接时需要输入本机的配对码。不需要时可以随时在“被控设置”里关闭。</span>
+      <span>{snap.platform === 'macos' ? '开启后在后台安装 NyaRemoteControl 服务：开机自启，关掉主程序、锁屏和重启未登录界面也能操作。客户端第一次连接时需要输入本机的配对码。不需要时可以随时在“被控设置”里关闭。' : '开启后在后台安装 NyaRemoteControl 服务：开机自启，锁屏、登录界面和 UAC 弹窗也能操作。客户端第一次连接时需要输入本机的配对码。不需要时可以随时在“被控设置”里关闭。'}</span>
     </div>
     <button class="btn primary" onclick={() => run('enable')} disabled={!!snap.busy}><Icon name="power" size={16} />开启远程控制</button>
   </div>
@@ -53,7 +53,7 @@
 
 {#if snap.points_here === false}
   <div class="banner warn">
-    <Icon name="alert" /><span class="grow">已安装的服务用的不是本目录的 nya-server-svc.exe（程序被移动过，或服务由旧版本安装）。</span>
+    <Icon name="alert" /><span class="grow">{snap.platform === 'macos' ? '已安装的服务用的不是当前应用内置的服务程序（应用被移动过，或服务由旧版本安装）。' : '已安装的服务用的不是本目录的 nya-server-svc.exe（程序被移动过，或服务由旧版本安装）。'}</span>
     <button class="btn sm" onclick={() => run('svc', { action: 'install' })}>重新安装服务</button>
   </div>
 {:else if snap.svc === 'running' && !snap.live}
@@ -113,7 +113,7 @@
       </div>
       <div class="hint">客户端第一次连接时输入；也可以用手机版扫二维码，或把配对链接发给电脑版。已配对的客户端之后不再需要。</div>
     {:else}
-      <div class="pair"><button class="btn" onclick={onelevate}><Icon name="shield" size={16} />以管理员身份查看</button></div>
+      <div class="pair"><button class="btn" onclick={onelevate}><Icon name="shield" size={16} />{snap.platform === 'macos' ? '指纹 / 密码解锁查看' : '以管理员身份查看'}</button></div>
       <div class="hint">配对码可以让别人控制这台电脑，只有管理员能查看。</div>
     {/if}
   </div>

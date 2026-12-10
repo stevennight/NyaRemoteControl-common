@@ -14,6 +14,8 @@ export type Config = {
   check_updates: boolean;
   /** Addresses for pairing links besides the local IPs (port forwarding, frp). */
   public_address: string;
+  /** macOS host: swap incoming remote Ctrl and Command keys so Windows/phone clients can use Ctrl+C/V. */
+  swap_cmd_ctrl?: boolean;
 };
 
 /** The pairing link (administrators only): QR code for phones, link for computers. */
@@ -50,6 +52,13 @@ export type Snapshot = {
   load_error: string | null;
   busy: string | null;
   log_dir: string;
+  /** Host platform ('windows' when omitted). */
+  platform?: 'windows' | 'macos';
+  /** macOS TCC permissions required for unattended screen capture and input injection. */
+  permissions?: {
+    screen_recording: boolean;
+    accessibility: boolean;
+  };
 };
 
 export type Component = {
@@ -61,6 +70,10 @@ export type Component = {
   installed: boolean;
   url: string;
   note: string;
+  /** Built into the OS / app on this platform (no separate download needed). */
+  builtin?: boolean;
+  /** Not supported on this OS due to platform driver restrictions. */
+  unsupported?: boolean;
 };
 
 export type Install = {
