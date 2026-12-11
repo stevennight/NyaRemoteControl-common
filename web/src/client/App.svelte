@@ -94,8 +94,10 @@
           {cs}
           onadd={() => (local = { kind: 'add' })}
           onrename={(h) => (local = { kind: 'rename', host: h })}
+          oneditaddr={(h) => (local = { kind: 'edit_address', host: h })}
           ondelete={(h) => (local = { kind: 'delete', host: h })}
           onsettings={(h) => ((scope = h.address), (page = 'settings'))}
+          onrefresh={(s) => (cs = s)}
         />
       {:else if page === 'settings'}
         {#key scope}

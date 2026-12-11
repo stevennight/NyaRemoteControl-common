@@ -90,6 +90,15 @@
             端口 UDP/TCP {snap.config.port}
           {/if}
         </span>
+        {#if (snap.status?.relay_status?.length ?? 0) > 0}
+          <div style="display:flex; flex-wrap:wrap; gap:6px; margin-top:6px;">
+            {#each snap.status!.relay_status! as rs (rs.server)}
+              <span class="chip {rs.state === 'online' ? 'ok' : rs.state === 'auth_error' ? 'err' : 'warn'}">
+                中继 {rs.server} · {rs.message}{rs.rtt_ms ? ` (${rs.rtt_ms} ms)` : ''}
+              </span>
+            {/each}
+          </div>
+        {/if}
       </div>
     </div>
   </div>

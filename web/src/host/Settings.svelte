@@ -2,6 +2,7 @@
   import Seg from '../lib/Seg.svelte';
   import Switch from '../lib/Switch.svelte';
   import Modal from '../lib/Modal.svelte';
+  import Icon from '../lib/Icon.svelte';
   import { call, errorText } from './ipc';
   import { toast } from '../lib/notify.svelte';
   import type { Config, Snapshot } from './types';
@@ -58,6 +59,28 @@
       <div class="text"><b>显示名称</b><span>客户端看到的名字，留空 = 计算机名（{snap.computer}）</span></div>
       <input class="input sm addr" bind:value={c.name} placeholder={snap.computer} aria-label="显示名称" />
     </div>
+    <div class="field">
+      <div class="text"><b>P2P 打洞与中继配置</b><span>默认自动沿用本机客户端在“关于与诊断”中填写的中继节点与个人设备簿口令，无需重复填写；关闭后可为本机被控服务单独指定</span></div>
+      <Switch bind:checked={() => c.sync_client_relays ?? true, (v) => { c.sync_client_relays = v; if (!v && !c.relays) c.relays = []; }} label="沿用本机客户端中继配置" />
+    </div>
+    {#if c.sync_client_relays === false}
+      {#each c.relays ?? [] as r, idx (idx)}
+        <div class="field">
+          <div class="ctl" style="flex:1; flex-wrap:wrap;">
+            <input class="input sm" style="flex:1; min-width:180px;" bind:value={r.server} placeholder="relay.example.com:47110" spellcheck="false" />
+            <input class="input sm" style="flex:1; min-width:160px;" type="password" bind:value={r.token} placeholder="relay_token" spellcheck="false" />
+          </div>
+          <div class="ctl">
+            <Switch bind:checked={r.enabled} label="启用" />
+            <button class="btn ghost icon" type="button" onclick={() => c.relays?.splice(idx, 1)}><Icon name="x" /></button>
+          </div>
+        </div>
+      {/each}
+      <div class="field">
+        <button class="btn" type="button" onclick={() => (c.relays = [...(c.relays ?? []), { server: '', token: '', enabled: true }])}><Icon name="plus" size={15} />添加独立中继节点</button>
+        <input class="input sm addr" type="password" value={c.discovery_key ?? ''} oninput={(e) => (c.discovery_key = (e.currentTarget as HTMLInputElement).value)} placeholder="设备簿口令（可选）" spellcheck="false" />
+      </div>
+    {/if}
   </div>
 
   <div class="card group">

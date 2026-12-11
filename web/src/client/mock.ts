@@ -114,6 +114,17 @@ export const mock: Mock = async (cmd, args, emit) => {
       state.client_name = args.name.trim();
       state.computer = state.client_name || state.computer_name;
       return clone();
+    case 'set_relays':
+      state.relays = args.relays;
+      state.discovery_key = args.discovery_key;
+      return clone();
+    case 'refresh_discovery':
+      return clone();
+    case 'set_host_address': {
+      const h = state.hosts.find((x) => x.address === args.address);
+      if (h) h.address = args.new_address || (h.paired ? `fp:${h.fingerprint_short ?? '0000'}` : h.address);
+      return clone();
+    }
     case 'diag':
       await wait(600);
       return '== NyaRemoteControl 客户端诊断 ==\n版本 0.2.0\n\n[0] Red Hat QXL controller vendor=1b36\n    显示器 \\\\.\\DISPLAY1 1920x1080 60Hz\n    硬件解码：[]\n\n音频输出：OK';

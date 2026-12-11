@@ -1,0 +1,1011 @@
+//! Unified multi-path client connector (`connect_smart`) and zero-knowledge
+//! online device discovery query (`query_relays_and_discovery`).
+//!
+//! Shared across Windows, macOS, and Android clients.
+
+use std::collections::HashMap;
+use std::net::{Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Result};
+use nya_relay_proto::{
+    encode_direct_frame, encode_signal_msg, is_lan_ip, parse_wire_frame, unix_now_secs,
+    verify_and_decode_auth, DirectFrame, DiscoveryCrypto, NatHint, RelayNodeConfig,
+    RelayNodeStatus, RouteMode, SignalMsg, WireFrame, DEFAULT_RELAY_PORT,
+};
+use quinn::{Connection, Endpoint};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+
+use crate::endpoint::{connect as quic_connect, resolve};
+use crate::identity::{Fingerprint, Identity};
+use crate::mux::{canonical_addr, MuxUdpSocket, PathKind};
+use crate::relay_host::{local_lan_addrs, RelayTcpConn};
+use crate::tcptunnel;
+
+/// Prefix used on `HostEntry.address` for devices saved purely by `Fingerprint` (no manual IP).
+pub const FP_ADDR_PREFIX: &str = "fp:";
+
+/// Tier 1 head-start given to configured/cached direct IPs in `RouteMode::Auto`
+/// (LAN connections complete in ~5–15ms, deterministically winning before any relay packet is sent).
+const DIRECT_HEAD_START: Duration = Duration::from_millis(120);
+/// Fast relay fallback delay when both peers are behind Symmetric NAT (or one is TCP-only).
+const SYMMETRIC_FAST_RELAY_DELAY: Duration = Duration::from_millis(300);
+/// Normal hole-punching window before falling back to blind relay allocation.
+const RELAY_FALLBACK_DELAY: Duration = Duration::from_millis(2200);
+/// Direct UDP vs Direct TCP head-start when `TransportPref::Auto` is used without relays.
+const DIRECT_TCP_HEAD_START: Duration = Duration::from_millis(2200);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportPref {
+    Auto { prefer_tcp: bool },
+    Udp,
+    Tcp,
+}
+
+impl TransportPref {
+    pub fn from_setting(s: &str, prefer_tcp: bool) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "udp" => Self::Udp,
+            "tcp" => Self::Tcp,
+            _ => Self::Auto { prefer_tcp },
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ConnectPlan {
+    /// Manual address string (may be empty, `"fp:..."`, or comma-separated `"192.168.1.20, ddns:47100"`),
+    /// plus any pairing-link candidate addresses or cached `last_direct_addr`.
+    pub direct_targets: Vec<String>,
+    /// Target host's certificate fingerprint (required for P2P hole-punching & relay).
+    pub pinned: Option<Fingerprint>,
+    /// Configured `nya-relay` nodes.
+    pub relays: Vec<RelayNodeConfig>,
+    /// Routing strategy (`Auto` / `Direct` / `P2p` / `Relay`).
+    pub route_mode: RouteMode,
+    /// Underlying UDP/TCP transport preference.
+    pub transport: TransportPref,
+}
+
+pub struct OpenedSession {
+    pub endpoint: Endpoint,
+    pub conn: Connection,
+    pub path: PathKind,
+    /// Real direct/LAN `SocketAddr` when connected directly (so callers can cache `last_direct_addr`).
+    pub direct_addr: Option<SocketAddr>,
+    /// Keeps an active TCP relay transport alive for the lifetime of the QUIC connection.
+    pub keepalive: Option<Arc<dyn Send + Sync>>,
+}
+
+/// Format a placeholder address key for a host that only has a `Fingerprint` and no static IP.
+pub fn format_fp_address(fp: &Fingerprint) -> String {
+    format!("{FP_ADDR_PREFIX}{}", fp.short())
+}
+
+/// True if `addr` is a `fp:...` placeholder rather than a network hostname/IP.
+pub fn is_fp_address(addr: &str) -> bool {
+    addr.trim().to_ascii_lowercase().starts_with(FP_ADDR_PREFIX)
+}
+
+/// Split a user's single address input field (supporting comma/semicolon separation) into clean
+/// network target strings, ignoring `fp:...` placeholders. Also extracts a full 64-hex fingerprint
+/// if the user pasted `fp:<64-hex>` directly into Quick Connect.
+pub fn split_direct_targets(raw: &str) -> (Vec<String>, Option<Fingerprint>) {
+    let trimmed = raw.trim();
+    if is_fp_address(trimmed) {
+        let rest = trimmed[FP_ADDR_PREFIX.len()..].trim();
+        let fp = Fingerprint::from_hex(rest);
+        return (Vec::new(), fp);
+    }
+    if let Some(fp) = Fingerprint::from_hex(trimmed) {
+        return (Vec::new(), Some(fp));
+    }
+    let list: Vec<String> = trimmed
+        .split([',', '，', ';'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_fp_address(s))
+        .map(ToOwned::to_owned)
+        .collect();
+    (list, None)
+}
+
+async fn resolve_and_rank_targets(targets: &[String], default_port: u16) -> Vec<SocketAddr> {
+    let mut set = tokio::task::JoinSet::new();
+    for t in targets {
+        let t = t.clone();
+        set.spawn(async move {
+            tokio::task::spawn_blocking(move || resolve(&t, default_port))
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+        });
+    }
+    let mut lan = Vec::new();
+    let mut wan = Vec::new();
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some(sa)) = res {
+            let sa = canonical_addr(sa);
+            if is_lan_ip(sa.ip()) {
+                if !lan.contains(&sa) {
+                    lan.push(sa);
+                }
+            } else if !wan.contains(&sa) {
+                wan.push(sa);
+            }
+        }
+    }
+    lan.extend(wan);
+    lan
+}
+
+async fn try_direct_udp(
+    mux: Arc<MuxUdpSocket>,
+    ep: Endpoint,
+    addr: SocketAddr,
+    id: Identity,
+    pinned: Option<Fingerprint>,
+    path: PathKind,
+) -> Result<OpenedSession> {
+    let wire_dst = mux.connect_addr(addr);
+    let conn = tokio::time::timeout(
+        Duration::from_secs(6),
+        quic_connect(&ep, wire_dst, &id, pinned),
+    )
+    .await
+    .map_err(|_| anyhow!("UDP 连接 {addr} 超时"))??;
+    let direct_addr = matches!(path, PathKind::DirectUdp).then_some(canonical_addr(addr));
+    Ok(OpenedSession {
+        endpoint: ep,
+        conn,
+        path,
+        direct_addr,
+        keepalive: None,
+    })
+}
+
+async fn try_direct_tcp(
+    addr: SocketAddr,
+    id: Identity,
+    pinned: Option<Fingerprint>,
+) -> Result<OpenedSession> {
+    let ep = tcptunnel::client_endpoint(addr).await?;
+    let conn = tokio::time::timeout(Duration::from_secs(7), quic_connect(&ep, addr, &id, pinned))
+        .await
+        .map_err(|_| anyhow!("TCP 连接 {addr} 超时"))??;
+    Ok(OpenedSession {
+        endpoint: ep,
+        conn,
+        path: PathKind::DirectTcp,
+        direct_addr: Some(canonical_addr(addr)),
+        keepalive: None,
+    })
+}
+
+#[derive(Clone)]
+struct ResolvedRelay {
+    cfg: RelayNodeConfig,
+    server_label: String,
+    addr: SocketAddr,
+}
+
+async fn resolve_usable_relays(relays: &[RelayNodeConfig]) -> Vec<ResolvedRelay> {
+    let mut set = tokio::task::JoinSet::new();
+    for r in relays.iter().filter(|r| r.is_usable()).cloned() {
+        set.spawn(async move {
+            let label = r.normalized_server();
+            let l2 = label.clone();
+            let addr = tokio::task::spawn_blocking(move || resolve(&l2, DEFAULT_RELAY_PORT))
+                .await
+                .ok()
+                .and_then(|res| res.ok())?;
+            Some(ResolvedRelay {
+                cfg: r,
+                server_label: label,
+                addr: canonical_addr(addr),
+            })
+        });
+    }
+    let mut out = Vec::new();
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some(item)) = res {
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// Allocate a blind relay channel (`0x1A` UDP preferred, `NYARLY1` TCP fallback) on `relay`
+/// and complete the QUIC handshake.
+async fn try_relay_via_node(
+    mux: Arc<MuxUdpSocket>,
+    ep: Endpoint,
+    relay: ResolvedRelay,
+    target_fp: Fingerprint,
+    id: Identity,
+    transport: TransportPref,
+) -> Result<OpenedSession> {
+    let token = relay.cfg.token.trim().to_owned();
+    let req_id = rand::thread_rng().next_u64().max(1);
+    let client_fp = id.fingerprint().0;
+
+    // 1. Try UDP relay unless caller forced TCP.
+    if !matches!(transport, TransportPref::Tcp) {
+        mux.allow_relay_peer(relay.addr, relay.server_label.clone(), None);
+        let mut rx = mux.subscribe_signals();
+        let alloc_pkt = encode_signal_msg(
+            &token,
+            &SignalMsg::RelayAllocate {
+                req_id,
+                target_fp: target_fp.0,
+                client_fp,
+            },
+        );
+        if mux.send_signal(&alloc_pkt, relay.addr).await.is_ok() {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
+            let mut ready_session = None;
+            while let Ok(Ok((peer, raw))) = tokio::time::timeout_at(deadline, rx.recv()).await {
+                if peer != relay.addr {
+                    continue;
+                }
+                if let Ok(WireFrame::AuthRaw {
+                    unix_sec,
+                    nonce,
+                    mac,
+                    body,
+                }) = parse_wire_frame(&raw)
+                {
+                    if let Ok((
+                        _,
+                        SignalMsg::RelayReady {
+                            req_id: r,
+                            ok,
+                            session_id,
+                            relay_cap_kbps,
+                            message,
+                        },
+                    )) = verify_and_decode_auth(
+                        [token.as_str()],
+                        unix_now_secs(),
+                        unix_sec,
+                        &nonce,
+                        &mac,
+                        body,
+                    ) {
+                        if r == req_id {
+                            if !ok {
+                                bail!("中继 {}：{}", relay.server_label, message);
+                            }
+                            ready_session = Some((session_id, relay_cap_kbps));
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if let Some((sid, cap_kbps)) = ready_session {
+                let cap_opt = (cap_kbps > 0).then_some(cap_kbps);
+                let vaddr = mux.register_udp_relay_session(
+                    sid,
+                    relay.addr,
+                    relay.server_label.clone(),
+                    cap_opt,
+                );
+                let conn = tokio::time::timeout(
+                    Duration::from_secs(7),
+                    quic_connect(&ep, vaddr, &id, Some(target_fp)),
+                )
+                .await
+                .map_err(|_| anyhow!("通过中继 {} (UDP) 握手超时", relay.server_label))??;
+                return Ok(OpenedSession {
+                    endpoint: ep,
+                    conn,
+                    path: PathKind::RelayedUdp {
+                        relay: relay.server_label,
+                        max_kbps: cap_opt,
+                    },
+                    direct_addr: None,
+                    keepalive: None,
+                });
+            }
+        }
+        if matches!(transport, TransportPref::Udp) {
+            bail!("中继 {} UDP 无响应", relay.server_label);
+        }
+    }
+
+    // 2. TCP relay fallback (`NYARLY1` framing fed into `MuxUdpSocket`).
+    let mut tcp_conn = RelayTcpConn::connect(relay.addr, mux.clone()).await?;
+    let alloc_pkt = encode_signal_msg(
+        &token,
+        &SignalMsg::RelayAllocate {
+            req_id,
+            target_fp: target_fp.0,
+            client_fp,
+        },
+    );
+    if !tcp_conn.send_control(alloc_pkt) {
+        bail!("中继 {} TCP 发送失败", relay.server_label);
+    }
+    let raw = tokio::time::timeout(Duration::from_secs(3), tcp_conn.sig_rx.recv())
+        .await
+        .map_err(|_| anyhow!("中继 {} TCP 响应超时", relay.server_label))?
+        .ok_or_else(|| anyhow!("中继 {} TCP 连接已关闭", relay.server_label))?;
+
+    let WireFrame::AuthRaw {
+        unix_sec,
+        nonce,
+        mac,
+        body,
+    } = parse_wire_frame(&raw)?
+    else {
+        bail!("中继响应格式错误");
+    };
+    let (
+        _,
+        SignalMsg::RelayReady {
+            ok,
+            session_id,
+            relay_cap_kbps,
+            message,
+            ..
+        },
+    ) = verify_and_decode_auth([token.as_str()], unix_now_secs(), unix_sec, &nonce, &mac, body)?
+    else {
+        bail!("中继未返回 RelayReady");
+    };
+    if !ok {
+        bail!("中继 {}：{}", relay.server_label, message);
+    }
+    let cap_opt = (relay_cap_kbps > 0).then_some(relay_cap_kbps);
+    let vaddr = mux.register_tcp_relay_session(
+        session_id,
+        tcp_conn.tx.clone(),
+        tcp_conn.queued.clone(),
+        relay.server_label.clone(),
+        cap_opt,
+    );
+    let keepalive: Arc<dyn Send + Sync> = Arc::new(tcp_conn);
+    let conn = tokio::time::timeout(
+        Duration::from_secs(7),
+        quic_connect(&ep, vaddr, &id, Some(target_fp)),
+    )
+    .await
+    .map_err(|_| anyhow!("通过中继 {} (TCP) 握手超时", relay.server_label))??;
+
+    Ok(OpenedSession {
+        endpoint: ep,
+        conn,
+        path: PathKind::RelayedTcp {
+            relay: relay.server_label,
+            max_kbps: cap_opt,
+        },
+        direct_addr: None,
+        keepalive: Some(keepalive),
+    })
+}
+
+/// Multi-path smart connector with deterministic tiered priority and user-selectable `RouteMode`.
+pub async fn connect_smart(plan: ConnectPlan, id: &Identity) -> Result<OpenedSession> {
+    // Bind a dual-stack `[::]:0` MuxUdpSocket (falls back to `0.0.0.0:0` on IPv4-only kernels).
+    let mux = match MuxUdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0).into()) {
+        Ok(m) => m,
+        Err(_) => MuxUdpSocket::bind("0.0.0.0:0".parse().unwrap())?,
+    };
+    let ep = mux.client_endpoint()?;
+
+    let mut clean_direct = Vec::new();
+    let mut inferred_fp = plan.pinned;
+    for raw in &plan.direct_targets {
+        let (parts, fp_opt) = split_direct_targets(raw);
+        if inferred_fp.is_none() {
+            inferred_fp = fp_opt;
+        }
+        for p in parts {
+            if !clean_direct.contains(&p) {
+                clean_direct.push(p);
+            }
+        }
+    }
+
+    let direct_addrs = if matches!(plan.route_mode, RouteMode::P2p | RouteMode::Relay)
+        || clean_direct.is_empty()
+    {
+        Vec::new()
+    } else {
+        resolve_and_rank_targets(&clean_direct, nya_proto::DEFAULT_PORT).await
+    };
+
+    let relays = if matches!(plan.route_mode, RouteMode::Direct) || inferred_fp.is_none() {
+        Vec::new()
+    } else {
+        resolve_usable_relays(&plan.relays).await
+    };
+
+    if direct_addrs.is_empty() && relays.is_empty() {
+        if plan.route_mode == RouteMode::Direct {
+            bail!("未填写有效的直连地址（当前连接模式设为“仅直连 IP”）");
+        }
+        if inferred_fp.is_none() {
+            bail!("该设备尚未配对（缺少设备证书指纹 ID）且无可用直连 IP");
+        }
+        bail!("没有可用的直连地址，且未配置可用的中继节点");
+    }
+
+    let mut tasks = tokio::task::JoinSet::<Result<OpenedSession>>::new();
+    let mut errors: Vec<String> = Vec::new();
+
+    // ---- Mode: Force Relay Only ---------------------------------------------
+    if plan.route_mode == RouteMode::Relay {
+        let Some(target_fp) = inferred_fp else {
+            bail!("强制中继模式需要已配对的设备指纹 ID");
+        };
+        if relays.is_empty() {
+            bail!("未配置可用的中继服务器");
+        }
+        for r in relays {
+            let (m, e, id_c, tr) = (mux.clone(), ep.clone(), id.clone(), plan.transport);
+            tasks.spawn(async move { try_relay_via_node(m, e, r, target_fp, id_c, tr).await });
+        }
+        while let Some(joined) = tasks.join_next().await {
+            if let Ok(res) = joined {
+                match res {
+                    Ok(win) => {
+                        tasks.abort_all();
+                        return Ok(win);
+                    }
+                    Err(e) => errors.push(format!("{e:#}")),
+                }
+            }
+        }
+        bail!("中继连接失败：{}", errors.join("；"));
+    }
+
+    // ---- Tier 1: Direct / LAN IP (with 120ms deterministic priority window) --
+    let prefer_direct_tcp = matches!(
+        plan.transport,
+        TransportPref::Tcp | TransportPref::Auto { prefer_tcp: true }
+    );
+    let mut pending_direct_tcp = Vec::new();
+
+    if !direct_addrs.is_empty() {
+        for &addr in &direct_addrs {
+            if prefer_direct_tcp {
+                let id_c = id.clone();
+                tasks.spawn(async move { try_direct_tcp(addr, id_c, inferred_fp).await });
+                if matches!(plan.transport, TransportPref::Auto { .. }) {
+                    pending_direct_tcp.push((addr, false)); // false = delayed UDP backup
+                }
+            } else {
+                let (m, e, id_c) = (mux.clone(), ep.clone(), id.clone());
+                tasks.spawn(async move {
+                    try_direct_udp(m, e, addr, id_c, inferred_fp, PathKind::DirectUdp).await
+                });
+                if matches!(plan.transport, TransportPref::Auto { .. }) {
+                    pending_direct_tcp.push((addr, true)); // true = delayed TCP backup
+                }
+            }
+        }
+
+        // Wait up to 120ms (or full completion if `Direct` only and no relays) so LAN always wins cleanly!
+        if !relays.is_empty() {
+            let tier1_deadline = tokio::time::Instant::now() + DIRECT_HEAD_START;
+            loop {
+                if tasks.is_empty() {
+                    break;
+                }
+                match tokio::time::timeout_at(tier1_deadline, tasks.join_next()).await {
+                    Ok(Some(Ok(Ok(win)))) => {
+                        tasks.abort_all();
+                        return Ok(win);
+                    }
+                    Ok(Some(Ok(Err(e)))) => errors.push(format!("{e:#}")),
+                    Ok(Some(Err(_))) => {}
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        }
+    }
+
+    // ---- Pure Direct Mode (or unpinned first-time IP connection) ------------
+    if relays.is_empty() {
+        if !pending_direct_tcp.is_empty() {
+            let head_deadline = tokio::time::Instant::now() + DIRECT_TCP_HEAD_START;
+            loop {
+                if tasks.is_empty() {
+                    break;
+                }
+                match tokio::time::timeout_at(head_deadline, tasks.join_next()).await {
+                    Ok(Some(Ok(Ok(win)))) => {
+                        tasks.abort_all();
+                        return Ok(win);
+                    }
+                    Ok(Some(Ok(Err(e)))) => errors.push(format!("{e:#}")),
+                    Ok(Some(Err(_))) => {}
+                    Ok(None) | Err(_) => break,
+                }
+            }
+            for (addr, is_tcp) in pending_direct_tcp.drain(..) {
+                let id_c = id.clone();
+                if is_tcp {
+                    tasks.spawn(async move { try_direct_tcp(addr, id_c, inferred_fp).await });
+                } else {
+                    let (m, e) = (mux.clone(), ep.clone());
+                    tasks.spawn(async move {
+                        try_direct_udp(m, e, addr, id_c, inferred_fp, PathKind::DirectUdp).await
+                    });
+                }
+            }
+        }
+        while let Some(joined) = tasks.join_next().await {
+            if let Ok(res) = joined {
+                match res {
+                    Ok(win) => {
+                        tasks.abort_all();
+                        return Ok(win);
+                    }
+                    Err(e) => errors.push(format!("{e:#}")),
+                }
+            }
+        }
+        bail!("连接失败：{}", errors.join("；"));
+    }
+
+    // ---- Tier 2: Multi-Relay P2P UDP Hole Punching --------------------------
+    let target_fp = inferred_fp.expect("checked relays require inferred_fp");
+    let req_id = rand::thread_rng().next_u64().max(1);
+    let client_fp = id.fingerprint().0;
+    let client_lan = local_lan_addrs(mux.local_socket_addr().port());
+
+    let mut online_relays: Vec<(u128, ResolvedRelay, NatHint)> = Vec::new();
+    let mut client_observed_ports: HashMap<std::net::IpAddr, u16> = HashMap::new();
+    let mut spawned_addrs: Vec<SocketAddr> = direct_addrs.clone();
+
+    // Answer incoming `PunchProbe` from host with `PunchAck` + trigger QUIC connect on new peer!
+    let (punch_hit_tx, mut punch_hit_rx) = tokio::sync::mpsc::unbounded_channel::<SocketAddr>();
+    let punch_responder = {
+        let mux_r = mux.clone();
+        let hit_tx = punch_hit_tx.clone();
+        let mut rx = mux.subscribe_signals();
+        tokio::spawn(async move {
+            while let Ok((peer, raw)) = rx.recv().await {
+                match parse_wire_frame(&raw) {
+                    Ok(WireFrame::Direct(DirectFrame::PunchProbe {
+                        req_id: r,
+                        sender_fp,
+                        seq,
+                    })) if r == req_id || sender_fp == target_fp.0 => {
+                        mux_r.mark_hole_punched(peer);
+                        let ack = encode_direct_frame(&DirectFrame::PunchAck {
+                            req_id: r,
+                            responder_fp: client_fp,
+                            seq,
+                        });
+                        let _ = mux_r.send_signal(&ack, peer).await;
+                        let _ = hit_tx.send(peer);
+                    }
+                    Ok(WireFrame::Direct(DirectFrame::PunchAck {
+                        req_id: r,
+                        responder_fp,
+                        ..
+                    })) if r == req_id || responder_fp == target_fp.0 => {
+                        mux_r.mark_hole_punched(peer);
+                        let _ = hit_tx.send(peer);
+                    }
+                    _ => {}
+                }
+            }
+        })
+    };
+
+    let mut sig_rx = mux.subscribe_signals();
+    let punch_t0 = Instant::now();
+    if !matches!(plan.transport, TransportPref::Tcp) {
+        for r in &relays {
+            mux.allow_relay_peer(r.addr, r.server_label.clone(), None);
+            let pkt = encode_signal_msg(
+                r.cfg.token.trim(),
+                &SignalMsg::PunchRequest {
+                    req_id,
+                    target_fp: target_fp.0,
+                    client_fp,
+                    client_lan_addrs: client_lan.clone(),
+                    client_nat_hint: NatHint::Unknown,
+                },
+            );
+            let _ = mux.send_signal(&pkt, r.addr).await;
+        }
+    }
+
+    let mut relay_started = matches!(plan.transport, TransportPref::Tcp);
+    let mut tier3_at = tokio::time::Instant::now() + RELAY_FALLBACK_DELAY;
+    if relay_started {
+        tier3_at = tokio::time::Instant::now();
+    }
+
+    let mut probe_tasks = Vec::new();
+
+    let result: Result<OpenedSession> = 'race: loop {
+        if relay_started && tasks.is_empty() {
+            break 'race Err(anyhow!(
+                "所有路径均无法连接（{}）",
+                if errors.is_empty() {
+                    "目标设备未在中继节点在线".into()
+                } else {
+                    errors.join("；")
+                }
+            ));
+        }
+
+        tokio::select! {
+            Some(joined) = tasks.join_next(), if !tasks.is_empty() => {
+                if let Ok(res) = joined {
+                    match res {
+                        Ok(win) => break 'race Ok(win),
+                        Err(e) => errors.push(format!("{e:#}")),
+                    }
+                }
+            }
+
+            Some(hit_peer) = punch_hit_rx.recv() => {
+                let canon = canonical_addr(hit_peer);
+                if !spawned_addrs.contains(&canon) {
+                    spawned_addrs.push(canon);
+                    let path = if is_lan_ip(canon.ip()) {
+                        PathKind::DirectUdp
+                    } else {
+                        mux.mark_hole_punched(canon);
+                        PathKind::HolePunchedUdp
+                    };
+                    let (m, e, id_c) = (mux.clone(), ep.clone(), id.clone());
+                    tasks.spawn(async move {
+                        try_direct_udp(m, e, canon, id_c, Some(target_fp), path).await
+                    });
+                }
+            }
+
+            Ok((peer, raw)) = sig_rx.recv(), if !matches!(plan.transport, TransportPref::Tcp) => {
+                let Some(r_node) = relays.iter().find(|r| r.addr == peer).cloned() else {
+                    continue;
+                };
+                let Ok(WireFrame::AuthRaw { unix_sec, nonce, mac, body }) = parse_wire_frame(&raw) else {
+                    continue;
+                };
+                let Ok((_, SignalMsg::PunchReply {
+                    req_id: r,
+                    found,
+                    host_pub_addr,
+                    host_lan_addrs,
+                    host_nat_hint,
+                    client_observed_addr,
+                    ..
+                })) = verify_and_decode_auth([r_node.cfg.token.trim()], unix_now_secs(), unix_sec, &nonce, &mac, body) else {
+                    continue;
+                };
+                if r != req_id || !found {
+                    continue;
+                }
+                let rtt = punch_t0.elapsed().as_millis();
+                if let Some(obs) = client_observed_addr {
+                    client_observed_ports.insert(peer.ip(), obs.port());
+                }
+                online_relays.push((rtt, r_node, host_nat_hint));
+
+                // 1. Fresh LAN addresses reported by host: probe immediately (same-Wi-Fi roaming!).
+                if plan.route_mode == RouteMode::Auto {
+                    for lan_a in host_lan_addrs {
+                        let canon = canonical_addr(lan_a);
+                        if !spawned_addrs.contains(&canon) {
+                            spawned_addrs.push(canon);
+                            let (m, e, id_c) = (mux.clone(), ep.clone(), id.clone());
+                            tasks.spawn(async move {
+                                try_direct_udp(m, e, canon, id_c, Some(target_fp), PathKind::DirectUdp).await
+                            });
+                        }
+                    }
+                }
+
+                // 2. Send continuous `PunchProbe` bursts towards `host_pub_addr` (and kick off QUIC after opening NAT pinhole).
+                if let Some(hpub) = host_pub_addr.map(canonical_addr) {
+                    mux.mark_hole_punched(hpub);
+                    let mux_b = mux.clone();
+                    probe_tasks.push(tokio::spawn(async move {
+                        for seq in 0..15u16 {
+                            let pkt = encode_direct_frame(&DirectFrame::PunchProbe {
+                                req_id,
+                                sender_fp: client_fp,
+                                seq,
+                            });
+                            let _ = mux_b.send_signal(&pkt, hpub).await;
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                    }));
+                    // Also launch QUIC handshake right after the initial pinhole packet goes out
+                    // (QUIC Initial packets themselves also punch/maintain the NAT mapping!).
+                    if !spawned_addrs.contains(&hpub) {
+                        spawned_addrs.push(hpub);
+                        let (m, e, id_c) = (mux.clone(), ep.clone(), id.clone());
+                        tasks.spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(45)).await;
+                            let path = if is_lan_ip(hpub.ip()) { PathKind::DirectUdp } else { PathKind::HolePunchedUdp };
+                            try_direct_udp(m, e, hpub, id_c, Some(target_fp), path).await
+                        });
+                    }
+                }
+
+                // 3. Fast-relay shortcut (~300ms): double-Symmetric NAT or TCP-only host cannot UDP punch.
+                let client_is_sym = client_observed_ports.len() >= 2 && {
+                    let mut it = client_observed_ports.values();
+                    let first = *it.next().unwrap();
+                    it.any(|&p| p != first)
+                };
+                if !relay_started
+                    && (host_nat_hint == NatHint::TcpOnly
+                        || (host_nat_hint == NatHint::Symmetric && client_is_sym))
+                {
+                    let fast = tokio::time::Instant::now() + SYMMETRIC_FAST_RELAY_DELAY;
+                    if fast < tier3_at {
+                        tier3_at = fast;
+                    }
+                }
+            }
+
+            _ = tokio::time::sleep_until(tier3_at), if !relay_started => {
+                relay_started = true;
+                // Spawn delayed direct TCP/UDP backups if any.
+                for (addr, is_tcp) in pending_direct_tcp.drain(..) {
+                    let id_c = id.clone();
+                    if is_tcp {
+                        tasks.spawn(async move { try_direct_tcp(addr, id_c, Some(target_fp)).await });
+                    } else {
+                        let (m, e) = (mux.clone(), ep.clone());
+                        tasks.spawn(async move {
+                            try_direct_udp(m, e, addr, id_c, Some(target_fp), PathKind::DirectUdp).await
+                        });
+                    }
+                }
+
+                // Sort candidate relays: online relays by lowest RTT first, then remaining relays (in case UDP to relay was blocked so PunchReply never came back!).
+                online_relays.sort_by_key(|(rtt, _, _)| *rtt);
+                let mut ordered_relays: Vec<ResolvedRelay> =
+                    online_relays.iter().map(|(_, r, _)| r.clone()).collect();
+                for r in &relays {
+                    if !ordered_relays.iter().any(|x| x.addr == r.addr) {
+                        ordered_relays.push(r.clone());
+                    }
+                }
+
+                for (idx, r) in ordered_relays.into_iter().enumerate() {
+                    let (m, e, id_c, tr) = (mux.clone(), ep.clone(), id.clone(), plan.transport);
+                    tasks.spawn(async move {
+                        if idx > 0 {
+                            // Stagger secondary relay nodes by 250ms so the lowest-RTT primary wins cleanly when healthy.
+                            tokio::time::sleep(Duration::from_millis(250 * idx as u64)).await;
+                        }
+                        try_relay_via_node(m, e, r, target_fp, id_c, tr).await
+                    });
+                }
+            }
+        }
+    };
+
+    punch_responder.abort();
+    for t in probe_tasks {
+        t.abort();
+    }
+    tasks.abort_all();
+    result
+}
+
+// ---- Zero-knowledge online device discovery & relay health check ------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredHost {
+    pub fingerprint: String,
+    pub fingerprint_short: String,
+    pub name: String,
+    pub platform: String,
+    pub lan_addrs: Vec<String>,
+    pub relay: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DiscoveryReport {
+    pub relays: Vec<RelayNodeStatus>,
+    /// All fingerprints (64-char hex) currently online under the user's `discovery_key`.
+    pub online_fingerprints: Vec<String>,
+    /// Decrypted online devices (callers filter out already-saved fingerprints to show "Discovered Online Devices").
+    pub discovered: Vec<DiscoveredHost>,
+}
+
+/// Probe configured `nya-relay` nodes for RTT/health and (when `discovery_key` is non-empty)
+/// fetch + end-to-end decrypt online computers belonging to the user's passphrase.
+pub async fn query_relays_and_discovery(
+    relays: &[RelayNodeConfig],
+    discovery_key: &str,
+) -> DiscoveryReport {
+    let disc = DiscoveryCrypto::from_passphrase(discovery_key).map(Arc::new);
+    let mut set = tokio::task::JoinSet::new();
+
+    for (idx, node) in relays.iter().cloned().enumerate() {
+        let disc_c = disc.clone();
+        set.spawn(async move {
+            let srv = node.normalized_server();
+            if srv.is_empty() {
+                return (idx, None, Vec::new());
+            }
+            if !node.enabled {
+                return (
+                    idx,
+                    Some(RelayNodeStatus {
+                        server: srv,
+                        state: "disabled".into(),
+                        rtt_ms: None,
+                        message: "已停用".into(),
+                    }),
+                    Vec::new(),
+                );
+            }
+            if node.token.trim().is_empty() {
+                return (
+                    idx,
+                    Some(RelayNodeStatus {
+                        server: srv,
+                        state: "auth_error".into(),
+                        rtt_ms: None,
+                        message: "缺少访问密钥".into(),
+                    }),
+                    Vec::new(),
+                );
+            }
+            let (st, hosts) = probe_one_relay(node, srv, disc_c).await;
+            (idx, Some(st), hosts)
+        });
+    }
+
+    let mut ordered_status: Vec<(usize, RelayNodeStatus)> = Vec::new();
+    let mut by_fp: HashMap<String, DiscoveredHost> = HashMap::new();
+
+    while let Some(res) = set.join_next().await {
+        let Ok((idx, st_opt, hosts)) = res else {
+            continue;
+        };
+        if let Some(st) = st_opt {
+            ordered_status.push((idx, st));
+        }
+        for h in hosts {
+            by_fp.entry(h.fingerprint.clone()).or_insert(h);
+        }
+    }
+
+    ordered_status.sort_by_key(|(i, _)| *i);
+    let mut discovered: Vec<DiscoveredHost> = by_fp.into_values().collect();
+    discovered.sort_by(|a, b| a.name.cmp(&b.name));
+    let online_fingerprints = discovered.iter().map(|d| d.fingerprint.clone()).collect();
+
+    DiscoveryReport {
+        relays: ordered_status.into_iter().map(|(_, s)| s).collect(),
+        online_fingerprints,
+        discovered,
+    }
+}
+
+async fn probe_one_relay(
+    node: RelayNodeConfig,
+    srv: String,
+    disc: Option<Arc<DiscoveryCrypto>>,
+) -> (RelayNodeStatus, Vec<DiscoveredHost>) {
+    let srv_lookup = srv.clone();
+    let Ok(Ok(addr)) =
+        tokio::task::spawn_blocking(move || resolve(&srv_lookup, DEFAULT_RELAY_PORT)).await
+    else {
+        return (
+            RelayNodeStatus {
+                server: srv,
+                state: "offline".into(),
+                rtt_ms: None,
+                message: "域名解析失败".into(),
+            },
+            Vec::new(),
+        );
+    };
+
+    let token = node.token.trim().to_owned();
+    let bind_any: SocketAddr = if addr.is_ipv6() {
+        (Ipv6Addr::UNSPECIFIED, 0).into()
+    } else {
+        "0.0.0.0:0".parse().unwrap()
+    };
+
+    if let Ok(sock) = tokio::net::UdpSocket::bind(bind_any).await {
+        let ping_nonce = rand::thread_rng().next_u64();
+        let ping_pkt = encode_signal_msg(&token, &SignalMsg::Ping { nonce: ping_nonce });
+        let t0 = Instant::now();
+        let _ = sock.send_to(&ping_pkt, addr).await;
+        if let Some(d) = &disc {
+            let list_pkt = encode_signal_msg(&token, &SignalMsg::ListGroup { group_id: d.group_id });
+            let _ = sock.send_to(&list_pkt, addr).await;
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
+        let mut rtt_ms = None;
+        let mut got_list = disc.is_none();
+        let mut hosts = Vec::new();
+        let mut buf = [0u8; 32768];
+
+        while !(rtt_ms.is_some() && got_list) {
+            let Ok(Ok((n, _))) = tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await
+            else {
+                break;
+            };
+            let Ok(WireFrame::AuthRaw {
+                unix_sec,
+                nonce,
+                mac,
+                body,
+            }) = parse_wire_frame(&buf[..n])
+            else {
+                continue;
+            };
+            let Ok((_, msg)) =
+                verify_and_decode_auth([token.as_str()], unix_now_secs(), unix_sec, &nonce, &mac, body)
+            else {
+                continue;
+            };
+            match msg {
+                SignalMsg::Pong { nonce, .. } if nonce == ping_nonce => {
+                    rtt_ms = Some(t0.elapsed().as_millis().max(1) as u32);
+                }
+                SignalMsg::ListGroupReply { entries } => {
+                    got_list = true;
+                    if rtt_ms.is_none() {
+                        rtt_ms = Some(t0.elapsed().as_millis().max(1) as u32);
+                    }
+                    if let Some(d) = &disc {
+                        for rec in entries {
+                            if let Ok(card) = d.decrypt_card(&rec.fingerprint, &rec.ciphertext) {
+                                let fp = Fingerprint(rec.fingerprint);
+                                hosts.push(DiscoveredHost {
+                                    fingerprint: fp.to_hex(),
+                                    fingerprint_short: fp.short(),
+                                    name: card.server_name,
+                                    platform: card.platform,
+                                    lan_addrs: card
+                                        .lan_addrs
+                                        .into_iter()
+                                        .map(|a| a.to_string())
+                                        .collect(),
+                                    relay: srv.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(rtt) = rtt_ms {
+            return (
+                RelayNodeStatus {
+                    server: srv,
+                    state: "online".into(),
+                    rtt_ms: Some(rtt),
+                    message: format!("在线 · {rtt} ms"),
+                },
+                hosts,
+            );
+        }
+    }
+
+    (
+        RelayNodeStatus {
+            server: srv,
+            state: "offline".into(),
+            rtt_ms: None,
+            message: "无响应（离线或访问密钥错误）".into(),
+        },
+        Vec::new(),
+    )
+}

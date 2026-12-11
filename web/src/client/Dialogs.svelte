@@ -4,7 +4,7 @@
   import Modal from '../lib/Modal.svelte';
   import { call, errorText } from '../lib/ipc';
   import { toast } from '../lib/notify.svelte';
-  import { isPairLink, type ClientState, type Local, type Phase } from './types';
+  import { isFpAddr, isPairLink, type ClientState, type Local, type Phase } from './types';
 
   let {
     phase,
@@ -39,6 +39,8 @@
         .catch(() => {});
     } else if (local?.kind === 'rename') {
       name = local.host.custom_name ? local.host.name : '';
+    } else if (local?.kind === 'edit_address') {
+      address = isFpAddr(local.host.address) ? '' : local.host.address;
     }
   });
 
@@ -69,6 +71,17 @@
     if (local?.kind !== 'rename') return;
     try {
       onstate(await call<ClientState>('rename_host', { address: local.host.address, name: name.trim() }));
+      local = null;
+    } catch (e) {
+      error = errorText(e);
+    }
+  }
+
+  async function saveAddress(e: SubmitEvent) {
+    e.preventDefault();
+    if (local?.kind !== 'edit_address') return;
+    try {
+      onstate(await call<ClientState>('set_host_address', { address: local.host.address, new_address: address.trim() }));
       local = null;
     } catch (e) {
       error = errorText(e);
@@ -168,6 +181,22 @@
     {#snippet footer()}
       <button class="btn ghost" onclick={() => (local = null)}>取消</button>
       <button class="btn primary" onclick={() => rename(new SubmitEvent('submit'))}>保存</button>
+    {/snippet}
+  </Modal>
+{:else if local?.kind === 'edit_address'}
+  {@const editHost = local.host}
+  <Modal title="设置直连 IP / 域名" onclose={() => (local = null)}>
+    <p>同一台设备同时支持<b>设备 ID（P2P 打洞 / 中继）</b>和<b>直连地址</b>，不会拆成两条记录。多个地址可用逗号分隔（如 <span class="mono">192.168.1.20, ddns.example.com:47100</span>），程序会自动优先走局域网 IP。</p>
+    <form onsubmit={saveAddress}>
+      <input class="input" bind:value={address} aria-label="直连地址" placeholder={editHost.paired ? '可留空（仅用设备 ID 打洞/中继连接）' : '请输入 IP 或域名'} spellcheck="false" use:autofocus />
+    </form>
+    {#if editHost.fingerprint_short}
+      <p class="hint">设备证书 ID：<span class="mono">{editHost.fingerprint_short}</span></p>
+    {/if}
+    {#if error}<div class="err">{error}</div>{/if}
+    {#snippet footer()}
+      <button class="btn ghost" onclick={() => (local = null)}>取消</button>
+      <button class="btn primary" onclick={() => saveAddress(new SubmitEvent('submit'))} disabled={!editHost.paired && !address.trim()}>保存</button>
     {/snippet}
   </Modal>
 {:else if local?.kind === 'delete'}

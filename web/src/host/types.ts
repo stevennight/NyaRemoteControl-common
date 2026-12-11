@@ -1,5 +1,8 @@
 // Shapes exchanged with the "本机" model (windows repo: app/src/app/host.rs).
 
+import type { RelayEntry, RelayStatus } from '../client/types';
+export type { RelayEntry, RelayStatus };
+
 export type Config = {
   port: number;
   bind: string;
@@ -16,6 +19,12 @@ export type Config = {
   public_address: string;
   /** macOS host: swap incoming remote Ctrl and Command keys so Windows/phone clients can use Ctrl+C/V. */
   swap_cmd_ctrl?: boolean;
+  /** Follow this computer's client relay & discovery settings automatically (default true). */
+  sync_client_relays?: boolean;
+  /** Custom relay nodes when sync_client_relays is false. */
+  relays?: RelayEntry[];
+  /** Custom zero-knowledge discovery passphrase when sync_client_relays is false. */
+  discovery_key?: string;
 };
 
 /** The pairing link (administrators only): QR code for phones, link for computers. */
@@ -33,6 +42,8 @@ export type Status = {
   /** Clients watching (not operating). */
   viewers: Conn[];
   recent: Event[];
+  /** Live presence of this host on configured nya-relay nodes. */
+  relay_status?: RelayStatus[];
 };
 
 export type Snapshot = {

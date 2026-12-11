@@ -29,6 +29,12 @@ pub struct Invite {
 
 impl Invite {
     pub fn to_link(&self) -> String {
+        self.to_link_with_relays(&[])
+    }
+
+    /// Format pairing link with optional public `nya-relay` server hints (`&r=host:port,...`).
+    /// Never includes `relay_token` or `discovery_key`.
+    pub fn to_link_with_relays(&self, relays: &[String]) -> String {
         let mut s = format!("{SCHEME}://pair?v={VERSION}");
         if !self.name.is_empty() {
             s.push_str("&n=");
@@ -40,9 +46,49 @@ impl Invite {
             s.push_str("&fp=");
             s.push_str(&fp.to_hex());
         }
+        let clean_relays: Vec<String> = relays
+            .iter()
+            .map(|r| r.trim())
+            .filter(|r| !r.is_empty())
+            .map(encode)
+            .collect();
+        if !clean_relays.is_empty() {
+            s.push_str("&r=");
+            s.push_str(&clean_relays.join(","));
+        }
         s.push_str("&c=");
         s.push_str(&self.code.replace('-', ""));
         s
+    }
+
+    /// Extract optional `&r=` relay server hints from a pairing link in `text`.
+    pub fn parse_relays(text: &str) -> Vec<String> {
+        let lower = text.to_ascii_lowercase();
+        let Some(start) = lower.find(&format!("{SCHEME}:")) else {
+            return Vec::new();
+        };
+        let Some(link) = text[start..]
+            .split(|c: char| c.is_whitespace() || c == '"' || c == '<' || c == '>')
+            .next()
+        else {
+            return Vec::new();
+        };
+        let Some((_, query)) = link.split_once('?') else {
+            return Vec::new();
+        };
+        for pair in query.split('&') {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            if k == "r" {
+                return v
+                    .split(',')
+                    .filter(|r| !r.is_empty())
+                    .filter_map(decode)
+                    .map(|r| r.trim().to_owned())
+                    .filter(|r| !r.is_empty())
+                    .collect();
+            }
+        }
+        Vec::new()
     }
 
     /// Find a pairing link in `text` (a pasted chat message, a scanned QR code).

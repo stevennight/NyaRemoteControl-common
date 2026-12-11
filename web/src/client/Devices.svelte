@@ -3,20 +3,46 @@
   import Menu from '../lib/Menu.svelte';
   import { call, errorText } from '../lib/ipc';
   import { toast } from '../lib/notify.svelte';
-  import { ago, hue, type ClientState, type Host } from './types';
+  import { ago, hue, isFpAddr, type ClientState, type DiscoveredHost, type Host } from './types';
 
   let {
     cs,
     onadd,
     onrename,
+    oneditaddr,
     ondelete,
     onsettings,
-  }: { cs: ClientState; onadd: () => void; onrename: (h: Host) => void; ondelete: (h: Host) => void; onsettings: (h: Host) => void } = $props();
+    onrefresh,
+  }: {
+    cs: ClientState;
+    onadd: () => void;
+    onrename: (h: Host) => void;
+    oneditaddr: (h: Host) => void;
+    ondelete: (h: Host) => void;
+    onsettings: (h: Host) => void;
+    onrefresh: (s: ClientState) => void;
+  } = $props();
 
   let address = $state('');
+  let refreshing = $state(false);
 
-  function connect(address: string, name?: string) {
-    call('connect', { address, name: name ?? null }).catch((e) => toast(errorText(e), 'error'));
+  function connect(target: string, name?: string) {
+    call('connect', { address: target, name: name ?? null }).catch((e) => toast(errorText(e), 'error'));
+  }
+
+  function connectDiscovered(d: DiscoveredHost) {
+    call('connect', { address: `fp:${d.fingerprint}`, name: d.name }).catch((e) => toast(errorText(e), 'error'));
+  }
+
+  async function refresh() {
+    refreshing = true;
+    try {
+      onrefresh(await call<ClientState>('refresh_discovery'));
+    } catch (e) {
+      toast(errorText(e), 'error');
+    } finally {
+      refreshing = false;
+    }
   }
 
   function quick(e: SubmitEvent) {
@@ -25,15 +51,23 @@
     if (a) connect(a);
   }
 
-  function copy(text: string) {
-    navigator.clipboard.writeText(text).then(() => toast('已复制地址', 'ok'));
+  function copy(text: string, label = '已复制地址') {
+    navigator.clipboard.writeText(text).then(() => toast(label, 'ok'));
   }
+
+  const hasRelays = $derived((cs.relays?.filter((r) => r.enabled && r.server.trim()).length ?? 0) > 0);
+  const discovered = $derived(cs.discovered ?? []);
 </script>
 
 <div class="head">
   <h2>设备</h2>
   <span class="sub">{cs.hosts.length} 台</span>
   <div class="right">
+    {#if hasRelays}
+      <button class="btn ghost" onclick={refresh} disabled={refreshing} title="从中继节点刷新在线状态">
+        <Icon name="refresh" size={15} />{refreshing ? '刷新中…' : '刷新在线'}
+      </button>
+    {/if}
     <button class="btn" onclick={onadd}><Icon name="plus" size={16} />添加设备</button>
   </div>
 </div>
@@ -51,7 +85,7 @@
 
 <form class="quick card" onsubmit={quick}>
   <Icon name="link" />
-  <input bind:value={address} placeholder="输入地址直接连接（如 100.64.0.2、host:47100），或粘贴配对链接" aria-label="地址" spellcheck="false" />
+  <input bind:value={address} placeholder="输入地址直接连接（如 192.168.1.20、host:47100），或粘贴配对链接" aria-label="地址" spellcheck="false" />
   <button class="btn primary" type="submit" disabled={!address.trim()}>连接</button>
 </form>
 
@@ -63,12 +97,21 @@
     <div class="card dev">
       <button class="thumb" style:--h={hue(h.name)} onclick={() => connect(h.address)} aria-label="连接 {h.name}">
         <span class="initial">{h.name.slice(0, 1).toUpperCase()}</span>
+        {#if h.online === true}
+          <span class="presence on" title="中继在线">在线</span>
+        {:else if h.online === false}
+          <span class="presence off" title="未在中继节点检测到心跳（局域网仍可直连）">离线</span>
+        {/if}
         <span class="go"><Icon name="play" size={16} />连接</span>
       </button>
       <div class="info">
         <div class="name" title={h.custom_name && h.server_name && h.server_name !== h.name ? `被控端名称：${h.server_name}` : h.name}>{h.name}</div>
         <div class="meta">
-          <span class="mono addr" title={h.address}>{h.address}</span>
+          {#if isFpAddr(h.address)}
+            <span class="mono addr" title="无固定 IP（通过 P2P 打洞 / 中继或自动发现局域网连接）">ID · {h.fingerprint_short || h.address.slice(3)}</span>
+          {:else}
+            <span class="mono addr" title={h.fingerprint_short ? `地址：${h.address} · 设备 ID：${h.fingerprint_short}` : h.address}>{h.address}</span>
+          {/if}
           {#if h.paired}<span class="chip ok">已配对</span>{:else}<span class="chip warn">未配对</span>{/if}
           {#if h.settings}<span class="chip" title="这台设备使用单独的连接设置">单独设置</span>{/if}
         </div>
@@ -81,7 +124,12 @@
           items={[
             { label: '连接设置', icon: 'sliders', onclick: () => onsettings(h) },
             { label: '改名', icon: 'edit', onclick: () => onrename(h) },
-            { label: '复制地址', icon: 'copy', onclick: () => copy(h.address) },
+            { label: isFpAddr(h.address) ? '设置直连 IP' : '修改直连 IP', icon: 'link', onclick: () => oneditaddr(h) },
+            {
+              label: isFpAddr(h.address) ? '复制设备 ID' : '复制地址',
+              icon: 'copy',
+              onclick: () => copy(h.fingerprint_short && isFpAddr(h.address) ? h.fingerprint_short : h.address, '已复制'),
+            },
             { label: '删除', icon: 'trash', danger: true, onclick: () => ondelete(h) },
           ]}
         />
@@ -91,22 +139,57 @@
   <button class="add" onclick={onadd}>
     <Icon name="plus" size={26} />
     <span>添加设备</span>
-    {#if !cs.hosts.length}<small>输入被控端的地址（Tailscale / EasyTier 等组网后的 IP），或粘贴被控端的配对链接</small>{/if}
+    {#if !cs.hosts.length}<small>粘贴被控端的配对链接、输入局域网/公网 IP，或在“关于与诊断”配置自建中继后自动发现同口令设备</small>{/if}
   </button>
 </div>
 
+{#if discovered.length > 0}
+  <div class="section-title disc-head">发现的在线设备（同设备簿口令）</div>
+  <div class="grid">
+    {#each discovered as d (d.fingerprint)}
+      <div class="card dev">
+        <button class="thumb" style:--h={hue(d.name)} onclick={() => connectDiscovered(d)} aria-label="配对连接 {d.name}">
+          <span class="initial">{d.name.slice(0, 1).toUpperCase()}</span>
+          <span class="presence on">在线</span>
+          <span class="go"><Icon name="key" size={16} />配对连接</span>
+        </button>
+        <div class="info">
+          <div class="name">{d.name}</div>
+          <div class="meta">
+            <span class="mono addr" title={d.fingerprint}>ID · {d.fingerprint_short}</span>
+            <span class="chip">{d.platform === 'macos' ? 'macOS' : 'Windows'}</span>
+          </div>
+          <div class="meta">首次连接需输入该电脑的配对码，配对后永久保存在本地</div>
+        </div>
+        <div class="actions">
+          <button class="btn primary" onclick={() => connectDiscovered(d)}>配对连接</button>
+        </div>
+      </div>
+    {/each}
+  </div>
+{/if}
+
 <style>
+  .right { display: flex; gap: 8px; align-items: center; margin-left: auto; }
   .upd { margin-bottom: 16px; }
   .quick { display: flex; gap: 10px; align-items: center; padding: 8px 8px 8px 16px; margin-bottom: 22px; color: var(--text-3); }
   .quick input { flex: 1; border: 0; outline: 0; background: transparent; color: var(--text); min-width: 0; padding: 4px 0; }
   .quick input::placeholder { color: var(--text-3); }
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 14px; }
+  .disc-head { margin-top: 26px; }
   .dev { padding: 12px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
   .thumb {
     height: 104px; border-radius: 8px; border: 0; cursor: pointer; position: relative; overflow: hidden;
     background: linear-gradient(135deg, hsl(var(--h) 45% 42%), hsl(calc(var(--h) + 40) 40% 22%));
     display: grid; place-items: center; color: #fff;
   }
+  .presence {
+    position: absolute; top: 8px; right: 8px; font-size: 11px; font-weight: 600;
+    padding: 2px 7px; border-radius: 99px; background: rgba(0, 0, 0, 0.52); color: #d8dce6;
+    display: inline-flex; align-items: center; gap: 5px;
+  }
+  .presence::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: #9ca3af; }
+  .presence.on::before { background: #34d399; box-shadow: 0 0 6px #34d399; }
   .initial { font-size: 40px; font-weight: 700; opacity: 0.9; letter-spacing: 1px; }
   .go { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; gap: 6px; background: rgba(0, 0, 0, 0.45); opacity: 0; transition: opacity 0.12s; font-weight: 600; }
   .thumb:hover .go, .thumb:focus-visible .go { opacity: 1; }

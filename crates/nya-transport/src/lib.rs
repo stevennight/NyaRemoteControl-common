@@ -10,16 +10,21 @@
 //! * [`folders`] – client folders served to the host's mounted drive
 
 pub mod clipfiles;
+pub mod connect;
 pub mod endpoint;
 pub mod filechan;
 pub mod files;
 pub mod folders;
 pub mod identity;
 pub mod invite;
+pub mod mux;
 pub mod pairing;
+pub mod relay_host;
 pub mod tcptunnel;
 pub mod tls;
 pub mod videodgram;
 
 pub use identity::{Fingerprint, Identity};
+pub use mux::{MuxUdpSocket, PathKind};
+pub use nya_relay_proto::{RelayNodeConfig, RelayNodeStatus, RouteMode};
 pub use quinn;

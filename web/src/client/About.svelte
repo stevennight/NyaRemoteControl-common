@@ -4,7 +4,7 @@
   import UpdateCard from '../lib/UpdateCard.svelte';
   import { call, errorText } from '../lib/ipc';
   import { toast } from '../lib/notify.svelte';
-  import type { ClientState } from './types';
+  import type { ClientState, RelayEntry } from './types';
 
   let { cs, onsaved }: { cs: ClientState; onsaved: (s: ClientState) => void } = $props();
   let report = $state('');
@@ -12,6 +12,48 @@
   // svelte-ignore state_referenced_locally
   let myName = $state(cs.client_name);
   let savingName = $state(false);
+
+  // svelte-ignore state_referenced_locally
+  let relays = $state<RelayEntry[]>(structuredClone($state.snapshot(cs.relays ?? [])));
+  // svelte-ignore state_referenced_locally
+  let discoveryKey = $state(cs.discovery_key ?? '');
+  let savingRelays = $state(false);
+
+  const relaysDirty = $derived(
+    JSON.stringify(relays) !== JSON.stringify(cs.relays ?? []) ||
+      discoveryKey.trim() !== (cs.discovery_key ?? '').trim(),
+  );
+
+  function addRelay() {
+    relays.push({ server: '', token: '', enabled: true });
+  }
+
+  async function saveRelays() {
+    savingRelays = true;
+    try {
+      const cleaned = relays
+        .map((r) => ({ server: r.server.trim(), token: r.token.trim(), enabled: r.enabled }))
+        .filter((r) => r.server.length > 0);
+      const s = await call<ClientState>('set_relays', {
+        relays: cleaned,
+        discovery_key: discoveryKey.trim(),
+      });
+      onsaved(s);
+      relays = structuredClone($state.snapshot(s.relays ?? []));
+      discoveryKey = s.discovery_key ?? '';
+      toast('中继与设备发现设置已保存', 'ok');
+    } catch (e) {
+      toast(errorText(e), 'error');
+    } finally {
+      savingRelays = false;
+    }
+  }
+
+  function statusOf(server: string) {
+    const t = server.trim();
+    if (!t) return null;
+    return (cs.relay_status ?? []).find((x) => x.server === t || x.server.startsWith(`${t}:`));
+  }
 
   async function setCheck(on: boolean) {
     try {
@@ -80,6 +122,46 @@
     <div class="field"><div class="text"><b>硬件解码</b><span>{cs.decode}</span></div></div>
   </div>
 
+  <div class="card group">
+    <h3>P2P 打洞与自建中继节点（nya-relay）</h3>
+    <p class="hint">
+      可添加 1 个或多个自建节点防止单点故障。平时优先局域网直连或 UDP 打洞 P2P（不走服务器带宽），仅打洞不通时自动选最低延迟节点加密盲转。默认同步给本机被控服务。
+    </p>
+    {#each relays as r, i (i)}
+      {@const st = statusOf(r.server)}
+      <div class="field relay-row">
+        <div class="relay-inputs">
+          <input class="input sm" bind:value={r.server} placeholder="服务器地址（如 relay.example.com:47110）" spellcheck="false" aria-label="中继服务器地址" />
+          <input class="input sm" type="password" bind:value={r.token} placeholder="访问密钥 (relay_token)" spellcheck="false" aria-label="中继访问密钥" />
+          {#if st}
+            <span class="chip {st.state === 'online' ? 'ok' : st.state === 'auth_error' ? 'err' : 'warn'}">{st.message}</span>
+          {/if}
+        </div>
+        <div class="ctl">
+          <Switch bind:checked={r.enabled} label="启用节点" />
+          <button class="btn ghost icon" title="移除节点" aria-label="移除节点" onclick={() => relays.splice(i, 1)}><Icon name="x" /></button>
+        </div>
+      </div>
+    {:else}
+      <div class="field"><div class="text"><span>未配置中继节点（当前仅使用局域网 / 公网 IP 直连模式）</span></div></div>
+    {/each}
+    <div class="field">
+      <div class="text">
+        <b>个人设备簿口令（可选，零知识端到端加密）</b>
+        <span>与中继密钥独立：仅填写了相同口令的设备能在“设备”页自动看到彼此在线（服务端仅存密文，关机 90 秒自动消失，首次控制仍需配对码）。留空则完全隐身</span>
+      </div>
+      <input class="input addr-key" type="password" bind:value={discoveryKey} placeholder="留空 = 不广播本机在线列表" spellcheck="false" aria-label="个人设备簿口令" />
+    </div>
+    <div class="field">
+      <button class="btn" type="button" onclick={addRelay}><Icon name="plus" size={16} />添加中继节点</button>
+      <div class="ctl">
+        <button class="btn primary" type="button" onclick={saveRelays} disabled={savingRelays || !relaysDirty}>
+          {savingRelays ? '保存并检测中…' : '保存中继设置'}
+        </button>
+      </div>
+    </div>
+  </div>
+
   <UpdateCard
     info={cs.update}
     current={cs.version}
@@ -97,7 +179,7 @@
       <Switch bind:checked={() => cs.close_to_tray, (v) => setTray(v)} label="关闭窗口时最小化到托盘" />
     </div>
     <div class="field">
-      <div class="text"><b>开机自动启动</b><span>登录 Windows 后在托盘运行，不打开窗口。和“远程控制本机”的服务无关：服务随电脑启动，不需要登录</span></div>
+      <div class="text"><b>开机自动启动</b><span>{cs.platform === 'macos' ? '登录 macOS 后在菜单栏运行，不打开窗口' : '登录 Windows 后在托盘运行，不打开窗口。和“远程控制本机”的服务无关：服务随电脑启动，不需要登录'}</span></div>
       <Switch bind:checked={() => cs.autostart, (v) => setAutostart(v)} label="开机自动启动" />
     </div>
   </div>
@@ -121,6 +203,11 @@
 </div>
 
 <style>
+  .hint { color: var(--text-3); font-size: 12.5px; margin: -4px 18px 8px; }
+  .relay-row { gap: 12px; align-items: center; }
+  .relay-inputs { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; flex: 1; min-width: 0; }
+  .relay-inputs .input { flex: 1; min-width: 190px; }
+  .addr-key { width: 240px; }
   .report { position: relative; border-top: 1px solid var(--line); max-height: 360px; overflow: auto; }
   .copy { position: sticky; float: right; top: 8px; margin: 8px 12px 0 0; }
 </style>

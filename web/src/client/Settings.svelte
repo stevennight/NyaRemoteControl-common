@@ -74,6 +74,13 @@
     ['datagram', '数据报 + 纠错', '丢包时靠纠错数据恢复，恢复不了就跳过这一帧，不卡顿；多占约 10–50% 带宽'],
   ];
   const transportHelp = $derived(transports.find((p) => p[0] === d.video_transport)?.[2] ?? '');
+  const routes = [
+    ['auto', '自动（直连优先）', '优先尝试局域网/直连 IP（120ms 优先窗口），未通自动尝试 P2P 打洞，最后走中继兜底'],
+    ['direct', '仅直连 IP', '只连接设备上填写的 IP/域名，完全不联系中继服务器、不打洞'],
+    ['p2p', '仅设备 ID（打洞 / 中继）', '忽略保存的旧 IP，直接通过中继按设备 ID 打洞或中继连接'],
+    ['relay', '强制服务器中继', '跳过直连和打洞，直接走延迟最低的中继节点（适合劣质 NAT 打洞高丢包网络）'],
+  ];
+  const routeHelp = $derived(routes.find((p) => p[0] === (d.route_mode ?? 'auto'))?.[2] ?? '');
   const connections = [
     ['auto', '自动', '优先 UDP；UDP 连不上或丢包严重时改用 TCP，UDP 恢复后自动换回'],
     ['udp', '仅 UDP', '延迟最低；网络限制 UDP 时可能连不上或卡顿'],
@@ -218,6 +225,12 @@
       </select>
     </div>
     <div class="field">
+      <div class="text"><b>寻址路径</b><span>{routeHelp}</span></div>
+      <select class="input" value={d.route_mode ?? 'auto'} onchange={(e) => (d.route_mode = (e.currentTarget as HTMLSelectElement).value)} aria-label="寻址路径">
+        {#each routes as [v, l] (v)}<option value={v}>{l}</option>{/each}
+      </select>
+    </div>
+    <div class="field">
       <div class="text"><b>连接方式</b><span>{connectionHelp}</span></div>
       <select class="input" bind:value={d.transport} aria-label="连接方式">
         {#each connections as [v, l] (v)}<option value={v}>{l}</option>{/each}
@@ -259,7 +272,7 @@
     {#if cs.platform === 'macos'}
       <div class="field">
         <div class="text"><b>互换 Command 与 Ctrl 键</b><span>连接 Windows 被控端时，把 Mac 的 Command 键映射为 Ctrl（方便 Cmd+C / Cmd+V）</span></div>
-        <Switch bind:checked={d.swap_cmd_ctrl} label="互换 Command 与 Ctrl 键" />
+        <Switch bind:checked={() => !!d.swap_cmd_ctrl, (v) => (d.swap_cmd_ctrl = v)} label="互换 Command 与 Ctrl 键" />
       </div>
     {/if}
     <div class="field"><div class="text"><b>连接后全屏</b></div><Switch bind:checked={d.fullscreen} label="连接后全屏" /></div>

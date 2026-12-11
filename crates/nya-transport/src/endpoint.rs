@@ -29,7 +29,7 @@ pub fn transport_config() -> TransportConfig {
     t
 }
 
-fn udp_socket(bind: SocketAddr) -> Result<std::net::UdpSocket> {
+pub(crate) fn udp_socket(bind: SocketAddr) -> Result<std::net::UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let sock = Socket::new(Domain::for_address(bind), Type::DGRAM, Some(Protocol::UDP))?;
     if bind.is_ipv6() {
@@ -39,9 +39,49 @@ fn udp_socket(bind: SocketAddr) -> Result<std::net::UdpSocket> {
     // Keyframes arrive in bursts; give the kernel room to absorb them.
     let _ = sock.set_recv_buffer_size(4 << 20);
     let _ = sock.set_send_buffer_size(4 << 20);
+    sock.set_nonblocking(true)?;
     sock.bind(&bind.into()).with_context(|| format!("bind UDP {bind}"))?;
-    Ok(sock.into())
+    let std_sock: std::net::UdpSocket = sock.into();
+    disable_windows_udp_connreset(&std_sock);
+    Ok(std_sock)
 }
+
+#[cfg(windows)]
+fn disable_windows_udp_connreset(sock: &std::net::UdpSocket) {
+    use std::os::windows::io::AsRawSocket;
+    const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+    let enable: u32 = 0;
+    let mut returned: u32 = 0;
+    unsafe {
+        extern "system" {
+            fn WSAIoctl(
+                s: usize,
+                dwIoControlCode: u32,
+                lpvInBuffer: *const core::ffi::c_void,
+                cbInBuffer: u32,
+                lpvOutBuffer: *mut core::ffi::c_void,
+                cbOutBuffer: u32,
+                lpcbBytesReturned: *mut u32,
+                lpOverlapped: *mut core::ffi::c_void,
+                lpCompletionRoutine: *const core::ffi::c_void,
+            ) -> i32;
+        }
+        let _ = WSAIoctl(
+            sock.as_raw_socket() as usize,
+            SIO_UDP_CONNRESET,
+            (&enable as *const u32).cast(),
+            core::mem::size_of::<u32>() as u32,
+            core::ptr::null_mut(),
+            0,
+            &mut returned,
+            core::ptr::null_mut(),
+            core::ptr::null(),
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn disable_windows_udp_connreset(_sock: &std::net::UdpSocket) {}
 
 fn make_endpoint(bind: SocketAddr, server: Option<quinn::ServerConfig>) -> Result<Endpoint> {
     let runtime = quinn::default_runtime().ok_or_else(|| anyhow!("no async runtime"))?;

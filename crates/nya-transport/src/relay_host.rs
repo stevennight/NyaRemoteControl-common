@@ -1,0 +1,887 @@
+//! Host-side multi-relay presence daemon (`HostRelayAgent`).
+//!
+//! Runs alongside the host's `MuxUdpSocket`:
+//! * Concurrently registers and sends 20s heartbeats to all enabled `nya-relay` nodes
+//!   (falling back to a persistent TCP signaling/relay connection per node if UDP is blocked).
+//! * Publishes optional zero-knowledge `ChaCha20-Poly1305` encrypted `DiscoveryCard`s when
+//!   `discovery_key` is configured.
+//! * Answers `PunchNotify` (deduplicated across multi-relays by `req_id`) with bidirectional
+//!   `PunchProbe` / `PunchAck` bursts on the exact same `MuxUdpSocket`.
+//! * Registers incoming `RelayIncoming` sessions (UDP `0x1A` or TCP `NYARLY1`) with their
+//!   `relay_cap_kbps` ceiling for `abr.rs`.
+
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use nya_relay_proto::{
+    decode_relay_data, encode_direct_frame, encode_signal_msg, encode_signal_msg_with,
+    is_relay_data_packet, is_signal_packet, parse_wire_frame, random_nonce, sign_registration,
+    unix_now_secs, verify_and_decode_auth, DirectFrame, DiscoveryCard, DiscoveryCrypto, NatHint,
+    RelayNodeConfig, RelayNodeStatus, SignalMsg, WireFrame, DEFAULT_RELAY_PORT,
+    HEARTBEAT_INTERVAL_SECS, MAX_LAN_ADDRS, TCP_SIGNAL_PREAMBLE,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, watch};
+
+use crate::endpoint::resolve;
+use crate::identity::Identity;
+use crate::mux::{canonical_addr, MuxUdpSocket};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostRelaySettings {
+    pub relays: Vec<RelayNodeConfig>,
+    pub discovery_key: String,
+    pub server_name: String,
+    /// `"windows"` | `"macos"`
+    pub platform: String,
+    pub listen_port: u16,
+}
+
+/// Active TCP connection to a `nya-relay` node (`NYARLY1\0` framed).
+pub(crate) struct RelayTcpConn {
+    pub tx: mpsc::UnboundedSender<Vec<u8>>,
+    pub queued: Arc<AtomicUsize>,
+    pub sig_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    writer_task: tokio::task::JoinHandle<()>,
+    reader_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for RelayTcpConn {
+    fn drop(&mut self) {
+        self.writer_task.abort();
+        self.reader_task.abort();
+    }
+}
+
+impl RelayTcpConn {
+    pub async fn connect(relay_addr: SocketAddr, mux: Arc<MuxUdpSocket>) -> anyhow::Result<Self> {
+        let tcp = tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(relay_addr))
+            .await
+            .map_err(|_| anyhow::anyhow!("TCP 连接中继 {relay_addr} 超时"))??;
+        let _ = tcp.set_nodelay(true);
+        let (mut r, mut w) = tcp.into_split();
+        w.write_all(&TCP_SIGNAL_PREAMBLE).await?;
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let queued_w = queued.clone();
+
+        let writer_task = tokio::spawn(async move {
+            let mut w = BufWriter::with_capacity(64 * 1024, w);
+            while let Some(frame) = rx.recv().await {
+                let mut batch = vec![frame];
+                while let Ok(more) = rx.try_recv() {
+                    batch.push(more);
+                }
+                let mut ok = true;
+                for f in &batch {
+                    queued_w.fetch_sub(f.len(), Ordering::Relaxed);
+                    if f.len() > u16::MAX as usize {
+                        continue;
+                    }
+                    if w.write_all(&(f.len() as u16).to_be_bytes()).await.is_err()
+                        || w.write_all(f).await.is_err()
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok || w.flush().await.is_err() {
+                    break;
+                }
+            }
+            let _ = w.shutdown().await;
+        });
+
+        let (sig_tx, sig_rx) = mpsc::unbounded_channel();
+        let reader_task = tokio::spawn(async move {
+            let mut len_buf = [0u8; 2];
+            while r.read_exact(&mut len_buf).await.is_ok() {
+                let flen = u16::from_be_bytes(len_buf) as usize;
+                if flen == 0 {
+                    continue;
+                }
+                let mut frame = vec![0u8; flen];
+                if r.read_exact(&mut frame).await.is_err() {
+                    break;
+                }
+                if is_relay_data_packet(&frame) {
+                    if let Some((sid, quic_pkt)) = decode_relay_data(&frame) {
+                        mux.feed_tcp_relay_packet(sid, quic_pkt.to_vec());
+                    }
+                } else if is_signal_packet(&frame) {
+                    if sig_tx.send(frame).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            tx,
+            queued,
+            sig_rx,
+            writer_task,
+            reader_task,
+        })
+    }
+
+    pub fn send_control(&self, frame: Vec<u8>) -> bool {
+        self.queued.fetch_add(frame.len(), Ordering::Relaxed);
+        self.tx.send(frame).is_ok()
+    }
+}
+
+/// Enumerate local non-loopback LAN / overlay IPv4 addresses on `port` (cross-platform).
+pub fn local_lan_addrs(port: u16) -> Vec<SocketAddr> {
+    let mut ips: Vec<(u8, IpAddr)> = Vec::new();
+
+    #[cfg(unix)]
+    {
+        unsafe {
+            let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+            if libc::getifaddrs(&mut ifap) == 0 && !ifap.is_null() {
+                let mut cur = ifap;
+                while !cur.is_null() {
+                    let ifa = &*cur;
+                    if !ifa.ifa_addr.is_null() && (ifa.ifa_flags as i32 & libc::IFF_UP) != 0 {
+                        let fam = (*ifa.ifa_addr).sa_family as i32;
+                        if fam == libc::AF_INET {
+                            let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                            let v4 = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                            if !v4.is_loopback() && !v4.is_link_local() && !v4.is_unspecified() {
+                                let name = if !ifa.ifa_name.is_null() {
+                                    std::ffi::CStr::from_ptr(ifa.ifa_name)
+                                        .to_string_lossy()
+                                        .to_ascii_lowercase()
+                                } else {
+                                    String::new()
+                                };
+                                let rank = if name.starts_with("en")
+                                    || name.starts_with("eth")
+                                    || name.starts_with("wlan")
+                                {
+                                    0 // Physical LAN Wi-Fi / Ethernet first
+                                } else if name.starts_with("utun")
+                                    || name.starts_with("tun")
+                                    || name.starts_with("zt")
+                                {
+                                    1 // Overlay networks
+                                } else if ["docker", "vmnet", "vmenet", "bridge", "awdl", "llw"]
+                                    .iter()
+                                    .any(|k| name.contains(k))
+                                {
+                                    3
+                                } else {
+                                    2
+                                };
+                                ips.push((rank, IpAddr::V4(v4)));
+                            }
+                        }
+                    }
+                    cur = ifa.ifa_next;
+                }
+                libc::freeifaddrs(ifap);
+            }
+        }
+    }
+
+    // Fallback & primary route check on all OSes (including Windows).
+    if let Ok(s) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        if s.connect("198.51.100.1:80").is_ok() {
+            if let Ok(local) = s.local_addr() {
+                let ip = local.ip();
+                if !ip.is_loopback() && !ip.is_unspecified() {
+                    ips.insert(0, (0, ip));
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::net::ToSocketAddrs;
+        if let Ok(host) = std::env::var("COMPUTERNAME") {
+            if let Ok(iter) = (host.as_str(), port).to_socket_addrs() {
+                for sa in iter {
+                    if let IpAddr::V4(v4) = sa.ip() {
+                        if !v4.is_loopback() && !v4.is_link_local() && !v4.is_unspecified() {
+                            ips.push((1, IpAddr::V4(v4)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    ips.sort_by_key(|(r, _)| *r);
+    let mut out = Vec::new();
+    for (_, ip) in ips {
+        let sa = SocketAddr::new(ip, port);
+        if !out.contains(&sa) {
+            out.push(sa);
+            if out.len() >= MAX_LAN_ADDRS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct SharedAgentState {
+    statuses: HashMap<String, RelayNodeStatus>,
+    /// Observed public UDP addresses reported by each distinct relay IP (for multi-relay NAT check).
+    observed_ports: HashMap<IpAddr, u16>,
+    recent_punch_reqs: VecDeque<u64>,
+}
+
+impl SharedAgentState {
+    fn inferred_multi_relay_nat(&self) -> Option<NatHint> {
+        if self.observed_ports.len() < 2 {
+            return None;
+        }
+        let mut iter = self.observed_ports.values();
+        let first = *iter.next()?;
+        if iter.any(|&p| p != first) {
+            Some(NatHint::Symmetric)
+        } else {
+            Some(NatHint::Cone)
+        }
+    }
+
+    fn mark_punch_req(&mut self, req_id: u64) -> bool {
+        if self.recent_punch_reqs.contains(&req_id) {
+            return false;
+        }
+        if self.recent_punch_reqs.len() >= 128 {
+            self.recent_punch_reqs.pop_front();
+        }
+        self.recent_punch_reqs.push_back(req_id);
+        true
+    }
+}
+
+/// Handle controlling the host's multi-relay background worker tasks.
+#[derive(Clone)]
+pub struct HostRelayAgent {
+    tx: watch::Sender<HostRelaySettings>,
+    shared: Arc<Mutex<SharedAgentState>>,
+    stop_tx: watch::Sender<bool>,
+}
+
+impl HostRelayAgent {
+    pub fn spawn(mux: Arc<MuxUdpSocket>, identity: Identity, initial: HostRelaySettings) -> Self {
+        let (tx, mut rx) = watch::channel(initial.clone());
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let shared = Arc::new(Mutex::new(SharedAgentState::default()));
+
+        // Background responder for incoming peer-to-peer `PunchProbe` packets on `MuxUdpSocket`.
+        let host_fp = identity.fingerprint().0;
+        {
+            let mux_p = mux.clone();
+            let mut sig_rx = mux.subscribe_signals();
+            let mut stop_p = stop_rx.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = stop_p.changed() => break,
+                        res = sig_rx.recv() => {
+                            let Ok((peer, pkt)) = res else { continue };
+                            if let Ok(WireFrame::Direct(DirectFrame::PunchProbe { req_id, seq, .. })) = parse_wire_frame(&pkt) {
+                                mux_p.mark_hole_punched(peer);
+                                let ack = encode_direct_frame(&DirectFrame::PunchAck {
+                                    req_id,
+                                    responder_fp: host_fp,
+                                    seq,
+                                });
+                                let _ = mux_p.send_signal(&ack, peer).await;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        // Supervisor restarting per-relay workers whenever `HostRelaySettings` changes.
+        let shared_sup = shared.clone();
+        tokio::spawn(async move {
+            let mut cur = initial;
+            loop {
+                let mut workers = tokio::task::JoinSet::new();
+                {
+                    let mut guard = shared_sup.lock().unwrap();
+                    guard.statuses.clear();
+                    guard.observed_ports.clear();
+                    for r in &cur.relays {
+                        let srv = r.normalized_server();
+                        if srv.is_empty() {
+                            continue;
+                        }
+                        let st = if !r.enabled {
+                            RelayNodeStatus {
+                                server: srv.clone(),
+                                state: "disabled".into(),
+                                rtt_ms: None,
+                                message: "已停用".into(),
+                            }
+                        } else if r.token.trim().is_empty() {
+                            RelayNodeStatus {
+                                server: srv.clone(),
+                                state: "auth_error".into(),
+                                rtt_ms: None,
+                                message: "未填写访问密钥".into(),
+                            }
+                        } else {
+                            RelayNodeStatus {
+                                server: srv.clone(),
+                                state: "connecting".into(),
+                                rtt_ms: None,
+                                message: "正在连接…".into(),
+                            }
+                        };
+                        guard.statuses.insert(srv, st);
+                    }
+                }
+
+                for node in cur.relays.iter().filter(|r| r.is_usable()).cloned() {
+                    let mux_w = mux.clone();
+                    let id_w = identity.clone();
+                    let cfg_w = cur.clone();
+                    let sh_w = shared_sup.clone();
+                    workers.spawn(async move {
+                        run_single_relay_worker(mux_w, id_w, node, cfg_w, sh_w).await;
+                    });
+                }
+
+                tokio::select! {
+                    _ = stop_rx.changed() => {
+                        workers.abort_all();
+                        break;
+                    }
+                    res = rx.changed() => {
+                        workers.abort_all();
+                        if res.is_err() {
+                            break;
+                        }
+                        cur = rx.borrow_and_update().clone();
+                    }
+                }
+            }
+        });
+
+        Self {
+            tx,
+            shared,
+            stop_tx,
+        }
+    }
+
+    /// Hot-reload relay list, discovery passphrase, or display name without restarting QUIC.
+    pub fn update(&self, settings: HostRelaySettings) {
+        if *self.tx.borrow() != settings {
+            let _ = self.tx.send(settings);
+        }
+    }
+
+    /// Current connection status of all configured relay nodes (in configured order).
+    pub fn statuses(&self) -> Vec<RelayNodeStatus> {
+        let cfg = self.tx.borrow().clone();
+        let guard = self.shared.lock().unwrap();
+        let mut out = Vec::new();
+        for r in &cfg.relays {
+            let srv = r.normalized_server();
+            if srv.is_empty() {
+                continue;
+            }
+            if let Some(st) = guard.statuses.get(&srv) {
+                out.push(st.clone());
+            }
+        }
+        out
+    }
+
+    pub fn stop(&self) {
+        let _ = self.stop_tx.send(true);
+    }
+}
+
+fn set_node_status(
+    shared: &Arc<Mutex<SharedAgentState>>,
+    server_key: &str,
+    state: &str,
+    rtt_ms: Option<u32>,
+    message: impl Into<String>,
+) {
+    let mut guard = shared.lock().unwrap();
+    guard.statuses.insert(
+        server_key.to_owned(),
+        RelayNodeStatus {
+            server: server_key.to_owned(),
+            state: state.to_owned(),
+            rtt_ms,
+            message: message.into(),
+        },
+    );
+}
+
+async fn probe_single_node_nat(
+    mux: &MuxUdpSocket,
+    relay_addr: SocketAddr,
+    probe_port: u16,
+    primary_observed: SocketAddr,
+) -> NatHint {
+    if probe_port == 0 || probe_port == relay_addr.port() {
+        return NatHint::Unknown;
+    }
+    let probe_addr = SocketAddr::new(relay_addr.ip(), probe_port);
+    let nonce = random_nonce();
+    let mut rx = mux.subscribe_signals();
+    let pkt = encode_direct_frame(&DirectFrame::NatProbe { nonce });
+    if mux.send_signal(&pkt, probe_addr).await.is_err() {
+        return NatHint::Unknown;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(260);
+    while let Ok( Ok((peer, raw)) ) = tokio::time::timeout_at(deadline, rx.recv()).await {
+        if peer.ip() == probe_addr.ip() {
+            if let Ok(WireFrame::Direct(DirectFrame::NatProbeReply { nonce: n, observed })) =
+                parse_wire_frame(&raw)
+            {
+                if n == nonce {
+                    return if observed.port() == primary_observed.port() {
+                        NatHint::Cone
+                    } else {
+                        NatHint::Symmetric
+                    };
+                }
+            }
+        }
+    }
+    NatHint::Unknown
+}
+
+fn spawn_host_punch_burst(
+    mux: Arc<MuxUdpSocket>,
+    host_fp: [u8; 32],
+    req_id: u64,
+    client_pub: Option<SocketAddr>,
+    client_lan: Vec<SocketAddr>,
+) {
+    let mut targets = Vec::new();
+    for a in client_lan {
+        if !targets.contains(&a) {
+            targets.push(a);
+        }
+    }
+    if let Some(pub_a) = client_pub {
+        mux.mark_hole_punched(pub_a);
+        if !targets.contains(&pub_a) {
+            targets.push(pub_a);
+        }
+    }
+    if targets.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut rx = mux.subscribe_signals();
+        for seq in 0..14u16 {
+            let probe = encode_direct_frame(&DirectFrame::PunchProbe {
+                req_id,
+                sender_fp: host_fp,
+                seq,
+            });
+            for &dst in &targets {
+                let _ = mux.send_signal(&probe, dst).await;
+            }
+            let wait = tokio::time::Instant::now() + Duration::from_millis(100);
+            while let Ok(Ok((peer, raw))) = tokio::time::timeout_at(wait, rx.recv()).await {
+                if let Ok(WireFrame::Direct(DirectFrame::PunchAck { req_id: r, .. })) =
+                    parse_wire_frame(&raw)
+                {
+                    if r == req_id {
+                        mux.mark_hole_punched(peer);
+                        return;
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn build_discovery_payload(
+    disc: Option<&DiscoveryCrypto>,
+    host_fp: &[u8; 32],
+    cfg: &HostRelaySettings,
+    lan_addrs: &[SocketAddr],
+) -> Option<nya_relay_proto::DiscoveryPayload> {
+    let crypto = disc?;
+    let card = DiscoveryCard {
+        server_name: cfg.server_name.clone(),
+        platform: cfg.platform.clone(),
+        lan_addrs: lan_addrs.to_vec(),
+        proto_major: nya_proto::PROTO_MAJOR,
+    };
+    crypto.encrypt_card(host_fp, &card).ok()
+}
+
+async fn run_single_relay_worker(
+    mux: Arc<MuxUdpSocket>,
+    identity: Identity,
+    node: RelayNodeConfig,
+    cfg: HostRelaySettings,
+    shared: Arc<Mutex<SharedAgentState>>,
+) {
+    let server_key = node.normalized_server();
+    let token = node.token.trim().to_owned();
+    let host_fp = identity.fingerprint().0;
+    let disc = DiscoveryCrypto::from_passphrase(&cfg.discovery_key);
+
+    loop {
+        let target_str = server_key.clone();
+        let resolved = tokio::task::spawn_blocking(move || resolve(&target_str, DEFAULT_RELAY_PORT))
+            .await
+            .ok()
+            .and_then(|r| r.ok());
+
+        let Some(relay_addr) = resolved.map(canonical_addr) else {
+            set_node_status(&shared, &server_key, "offline", None, "域名解析失败");
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            continue;
+        };
+
+        mux.allow_relay_peer(relay_addr, server_key.clone(), None);
+
+        // Step 1: Try UDP Registration (up to 3 attempts, 1.1s each).
+        let mut udp_reg = None;
+        let mut auth_failed_msg = None;
+        let mut sig_rx = mux.subscribe_signals();
+        let mut local_nat = shared
+            .lock()
+            .unwrap()
+            .inferred_multi_relay_nat()
+            .unwrap_or(NatHint::Unknown);
+
+        for _ in 0..3 {
+            let lan_addrs = local_lan_addrs(cfg.listen_port);
+            let ts = unix_now_secs();
+            let nonce = random_nonce();
+            let Ok(sig) = sign_registration(&identity.cert_der, &identity.key_der, ts, &nonce)
+            else {
+                set_node_status(&shared, &server_key, "auth_error", None, "本机证书签名失败");
+                return;
+            };
+            let discovery = build_discovery_payload(disc.as_ref(), &host_fp, &cfg, &lan_addrs);
+            let pkt = encode_signal_msg_with(
+                &token,
+                ts,
+                nonce,
+                &SignalMsg::Register {
+                    cert_der: identity.cert_der.clone(),
+                    sig,
+                    lan_addrs,
+                    nat_hint: local_nat,
+                    discovery,
+                },
+            );
+            let t0 = Instant::now();
+            if mux.send_signal(&pkt, relay_addr).await.is_err() {
+                break;
+            }
+
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(1100);
+            while let Ok(Ok((peer, raw))) = tokio::time::timeout_at(deadline, sig_rx.recv()).await {
+                if peer != relay_addr {
+                    continue;
+                }
+                if let Ok(WireFrame::AuthRaw {
+                    unix_sec,
+                    nonce: n,
+                    mac,
+                    body,
+                }) = parse_wire_frame(&raw)
+                {
+                    if let Ok((_, SignalMsg::RegisterAck {
+                        ok,
+                        host_session_id,
+                        observed_addr,
+                        relay_cap_kbps,
+                        probe_port,
+                        message,
+                    })) = verify_and_decode_auth([token.as_str()], unix_now_secs(), unix_sec, &n, &mac, body)
+                    {
+                        if ok {
+                            let rtt = t0.elapsed().as_millis().max(1) as u32;
+                            udp_reg = Some((
+                                host_session_id,
+                                rtt,
+                                observed_addr,
+                                relay_cap_kbps,
+                                probe_port,
+                            ));
+                        } else {
+                            auth_failed_msg = Some(message);
+                        }
+                        break;
+                    }
+                }
+            }
+            if udp_reg.is_some() || auth_failed_msg.is_some() {
+                break;
+            }
+        }
+
+        if let Some(msg) = auth_failed_msg {
+            set_node_status(&shared, &server_key, "auth_error", None, msg);
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            continue;
+        }
+
+        // Branch A: UDP online loop.
+        if let Some((session_id, rtt_ms, observed_opt, cap_kbps, probe_port)) = udp_reg {
+            mux.allow_relay_peer(
+                relay_addr,
+                server_key.clone(),
+                (cap_kbps > 0).then_some(cap_kbps),
+            );
+            if let Some(obs) = observed_opt {
+                {
+                    let mut g = shared.lock().unwrap();
+                    g.observed_ports.insert(relay_addr.ip(), obs.port());
+                    if let Some(inferred) = g.inferred_multi_relay_nat() {
+                        local_nat = inferred;
+                    }
+                }
+                if local_nat == NatHint::Unknown && probe_port > 0 {
+                    local_nat = probe_single_node_nat(&mux, relay_addr, probe_port, obs).await;
+                }
+            }
+            set_node_status(&shared, &server_key, "online", Some(rtt_ms), "UDP 在线");
+
+            let mut hb_tick = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
+            hb_tick.tick().await; // consume immediate tick
+            let mut missed_hb = 0u32;
+            let mut last_hb_sent: Option<Instant> = None;
+
+            loop {
+                tokio::select! {
+                    _ = hb_tick.tick() => {
+                        if last_hb_sent.is_some() {
+                            missed_hb += 1;
+                            if missed_hb >= 3 {
+                                set_node_status(&shared, &server_key, "connecting", None, "心跳超时，正在重连…");
+                                break;
+                            }
+                        }
+                        if let Some(inferred) = shared.lock().unwrap().inferred_multi_relay_nat() {
+                            local_nat = inferred;
+                        }
+                        let lan_addrs = local_lan_addrs(cfg.listen_port);
+                        let discovery = build_discovery_payload(disc.as_ref(), &host_fp, &cfg, &lan_addrs);
+                        let hb = encode_signal_msg(
+                            &token,
+                            &SignalMsg::Heartbeat {
+                                fingerprint: host_fp,
+                                host_session_id: session_id,
+                                lan_addrs,
+                                nat_hint: local_nat,
+                                discovery,
+                            },
+                        );
+                        last_hb_sent = Some(Instant::now());
+                        let _ = mux.send_signal(&hb, relay_addr).await;
+                    }
+                    res = sig_rx.recv() => {
+                        let Ok((peer, raw)) = res else { break };
+                        if peer != relay_addr {
+                            continue;
+                        }
+                        let Ok(WireFrame::AuthRaw { unix_sec, nonce: n, mac, body }) = parse_wire_frame(&raw) else {
+                            continue;
+                        };
+                        let Ok((_, msg)) = verify_and_decode_auth([token.as_str()], unix_now_secs(), unix_sec, &n, &mac, body) else {
+                            continue;
+                        };
+                        match msg {
+                            SignalMsg::HeartbeatAck { ok, observed_addr, relay_cap_kbps } => {
+                                if !ok {
+                                    // Relay restarted and lost in-memory state: re-register immediately!
+                                    break;
+                                }
+                                missed_hb = 0;
+                                let rtt = last_hb_sent.take().map(|t| t.elapsed().as_millis().max(1) as u32);
+                                if let Some(obs) = observed_addr {
+                                    shared.lock().unwrap().observed_ports.insert(relay_addr.ip(), obs.port());
+                                }
+                                mux.allow_relay_peer(
+                                    relay_addr,
+                                    server_key.clone(),
+                                    (relay_cap_kbps > 0).then_some(relay_cap_kbps),
+                                );
+                                if let Some(r) = rtt {
+                                    set_node_status(&shared, &server_key, "online", Some(r), "UDP 在线");
+                                }
+                            }
+                            SignalMsg::PunchNotify { req_id, client_pub_addr, client_lan_addrs, .. } => {
+                                if shared.lock().unwrap().mark_punch_req(req_id) {
+                                    spawn_host_punch_burst(
+                                        mux.clone(),
+                                        host_fp,
+                                        req_id,
+                                        client_pub_addr,
+                                        client_lan_addrs,
+                                    );
+                                }
+                            }
+                            SignalMsg::RelayIncoming { session_id: sid, relay_cap_kbps, .. } => {
+                                mux.register_udp_relay_session(
+                                    sid,
+                                    relay_addr,
+                                    server_key.clone(),
+                                    (relay_cap_kbps > 0).then_some(relay_cap_kbps),
+                                );
+                                let bind_pkt = encode_signal_msg(
+                                    &token,
+                                    &SignalMsg::RelayBind { session_id: sid, is_host: true },
+                                );
+                                let _ = mux.send_signal(&bind_pkt, relay_addr).await;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Branch B: UDP blocked -> fallback to persistent TCP connection (`NYARLY1`).
+        match RelayTcpConn::connect(relay_addr, mux.clone()).await {
+            Ok(mut tcp_conn) => {
+                let lan_addrs = local_lan_addrs(cfg.listen_port);
+                let ts = unix_now_secs();
+                let nonce = random_nonce();
+                let Ok(sig) = sign_registration(&identity.cert_der, &identity.key_der, ts, &nonce)
+                else {
+                    return;
+                };
+                let discovery = build_discovery_payload(disc.as_ref(), &host_fp, &cfg, &lan_addrs);
+                let pkt = encode_signal_msg_with(
+                    &token,
+                    ts,
+                    nonce,
+                    &SignalMsg::Register {
+                        cert_der: identity.cert_der.clone(),
+                        sig,
+                        lan_addrs,
+                        nat_hint: NatHint::TcpOnly,
+                        discovery,
+                    },
+                );
+                let t0 = Instant::now();
+                if !tcp_conn.send_control(pkt) {
+                    set_node_status(&shared, &server_key, "offline", None, "连接中断");
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    continue;
+                }
+                let reg_reply = tokio::time::timeout(Duration::from_secs(4), tcp_conn.sig_rx.recv()).await;
+                let mut tcp_session_id = 0u64;
+                if let Ok(Some(raw)) = reg_reply {
+                    if let Ok(WireFrame::AuthRaw { unix_sec, nonce: n, mac, body }) = parse_wire_frame(&raw) {
+                        if let Ok((_, SignalMsg::RegisterAck { ok, host_session_id, message, .. })) =
+                            verify_and_decode_auth([token.as_str()], unix_now_secs(), unix_sec, &n, &mac, body)
+                        {
+                            if ok {
+                                tcp_session_id = host_session_id;
+                            } else {
+                                set_node_status(&shared, &server_key, "auth_error", None, message);
+                                tokio::time::sleep(Duration::from_secs(15)).await;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if tcp_session_id == 0 {
+                    set_node_status(&shared, &server_key, "auth_error", None, "鉴权失败或密钥错误");
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    continue;
+                }
+                let rtt = t0.elapsed().as_millis().max(1) as u32;
+                set_node_status(&shared, &server_key, "online", Some(rtt), "TCP 在线（UDP 受限）");
+
+                let mut hb_tick = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
+                hb_tick.tick().await;
+                let mut last_hb = None;
+
+                loop {
+                    tokio::select! {
+                        _ = hb_tick.tick() => {
+                            let lan_addrs = local_lan_addrs(cfg.listen_port);
+                            let discovery = build_discovery_payload(disc.as_ref(), &host_fp, &cfg, &lan_addrs);
+                            let hb = encode_signal_msg(
+                                &token,
+                                &SignalMsg::Heartbeat {
+                                    fingerprint: host_fp,
+                                    host_session_id: tcp_session_id,
+                                    lan_addrs,
+                                    nat_hint: NatHint::TcpOnly,
+                                    discovery,
+                                },
+                            );
+                            last_hb = Some(Instant::now());
+                            if !tcp_conn.send_control(hb) {
+                                break;
+                            }
+                        }
+                        res = tcp_conn.sig_rx.recv() => {
+                            let Some(raw) = res else { break };
+                            let Ok(WireFrame::AuthRaw { unix_sec, nonce: n, mac, body }) = parse_wire_frame(&raw) else {
+                                continue;
+                            };
+                            let Ok((_, msg)) = verify_and_decode_auth([token.as_str()], unix_now_secs(), unix_sec, &n, &mac, body) else {
+                                continue;
+                            };
+                            match msg {
+                                SignalMsg::HeartbeatAck { ok, .. } => {
+                                    if !ok {
+                                        break;
+                                    }
+                                    if let Some(t) = last_hb.take() {
+                                        set_node_status(
+                                            &shared,
+                                            &server_key,
+                                            "online",
+                                            Some(t.elapsed().as_millis().max(1) as u32),
+                                            "TCP 在线（UDP 受限）",
+                                        );
+                                    }
+                                }
+                                SignalMsg::RelayIncoming { session_id: sid, relay_cap_kbps, .. } => {
+                                    mux.register_tcp_relay_session(
+                                        sid,
+                                        tcp_conn.tx.clone(),
+                                        tcp_conn.queued.clone(),
+                                        server_key.clone(),
+                                        (relay_cap_kbps > 0).then_some(relay_cap_kbps),
+                                    );
+                                    let bind_pkt = encode_signal_msg(
+                                        &token,
+                                        &SignalMsg::RelayBind { session_id: sid, is_host: true },
+                                    );
+                                    let _ = tcp_conn.send_control(bind_pkt);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                set_node_status(&shared, &server_key, "offline", None, "无法连接中继节点（请检查地址或密钥）");
+                tokio::time::sleep(Duration::from_secs(8)).await;
+            }
+        }
+    }
+}

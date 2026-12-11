@@ -3,6 +3,28 @@ import type { UpdateInfo } from '../lib/UpdateCard.svelte';
 
 export type SharedFolder = { path: string; name: string; read_only: boolean };
 
+export type RelayEntry = {
+  server: string;
+  token: string;
+  enabled: boolean;
+};
+
+export type RelayStatus = {
+  server: string;
+  state: 'disabled' | 'connecting' | 'online' | 'auth_error' | 'offline' | string;
+  rtt_ms: number | null;
+  message: string;
+};
+
+export type DiscoveredHost = {
+  fingerprint: string;
+  fingerprint_short: string;
+  name: string;
+  platform: string;
+  lan_addrs: string[];
+  relay: string;
+};
+
 export type Defaults = {
   mode: string; // office | game
   fullscreen: boolean;
@@ -38,6 +60,8 @@ export type Defaults = {
   hdr: boolean;
   /** How the session travels: auto | udp | tcp (QUIC over TCP). */
   transport: string;
+  /** Routing path preference: auto (Direct -> P2P -> Relay) | direct | p2p | relay. */
+  route_mode?: string;
   /** macOS client: swap Command and Control keys for this host. */
   swap_cmd_ctrl?: boolean;
 };
@@ -54,6 +78,10 @@ export type Host = {
   custom_name: boolean;
   /** Own connection settings; null = the defaults. */
   settings: Defaults | null;
+  /** Short human-readable certificate fingerprint (e.g. 3F2A-91C0-77DE-0B14) when paired. */
+  fingerprint_short?: string;
+  /** Live presence from discovery_key: true = online, false = offline, null/undefined = unknown. */
+  online?: boolean | null;
 };
 
 export type ClientState = {
@@ -76,6 +104,14 @@ export type ClientState = {
   defaults: Defaults;
   /** Host platform of this client app ('windows' when omitted). */
   platform?: 'windows' | 'macos';
+  /** Configured P2P hole-punching / relay servers. */
+  relays?: RelayEntry[];
+  /** Optional zero-knowledge passphrase to discover own online hosts end-to-end encrypted. */
+  discovery_key?: string;
+  /** Latest status of configured relays. */
+  relay_status?: RelayStatus[];
+  /** Unpaired online computers discovered under the same discovery_key. */
+  discovered?: DiscoveredHost[];
 };
 
 /** Where a connection attempt is. */
@@ -92,7 +128,14 @@ export type Phase =
 export const isPairLink = (s: string) => /nyaremote:\/\//i.test(s);
 
 /** Host management dialog that is open. */
-export type Local = { kind: 'add' } | { kind: 'rename'; host: Host } | { kind: 'delete'; host: Host } | null;
+export type Local =
+  | { kind: 'add' }
+  | { kind: 'rename'; host: Host }
+  | { kind: 'edit_address'; host: Host }
+  | { kind: 'delete'; host: Host }
+  | null;
+
+export const isFpAddr = (a: string) => /^fp:/i.test(a.trim());
 
 export function ago(unix: number): string {
   if (!unix) return '从未连接';
