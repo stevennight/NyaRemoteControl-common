@@ -184,7 +184,7 @@ impl AsyncUdpSocket for TunnelSocket {
     }
 
     fn may_fragment(&self) -> bool {
-        false
+        true
     }
 }
 

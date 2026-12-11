@@ -10,10 +10,8 @@
 //! * Registers incoming `RelayIncoming` sessions (UDP `0x1A` or TCP `NYARLY1`) with their
 //!   `relay_cap_kbps` ceiling for `abr.rs`.
 
-use std::collections::{HashMap, VecDeque};
-use std::net::{IpAddr, SocketAddr};
-#[cfg(unix)]
-use std::net::Ipv4Addr;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -155,9 +153,54 @@ impl RelayTcpConn {
     }
 }
 
-/// Enumerate local non-loopback LAN / overlay IPv4 addresses on `port` (cross-platform).
+/// True if `v4` is a genuine RFC 1918 private LAN address (`10/8`, `172.16/12`, `192.168/16`),
+/// excluding CGNAT/Tailscale (`100.64/10`), Clash Fake-IP (`198.18/15`), Radmin/Hamachi (`25/8`, `26/8`),
+/// loopback, and link-local.
+pub fn is_physical_lan_ipv4(v4: Ipv4Addr) -> bool {
+    v4.is_private() && !v4.is_loopback() && !v4.is_link_local() && !v4.is_unspecified()
+}
+
+/// True if `a` and `b` belong to the same local LAN neighborhood (safe to probe for same-Wi-Fi/LAN
+/// direct connect without accidentally routing across unrelated subnets into a slow background VPN).
+pub fn same_lan_neighborhood(a: IpAddr, b: IpAddr) -> bool {
+    match (a, b) {
+        (IpAddr::V4(va), IpAddr::V4(vb)) => {
+            if va.is_loopback() && vb.is_loopback() {
+                return true;
+            }
+            if !is_physical_lan_ipv4(va) || !is_physical_lan_ipv4(vb) {
+                return false;
+            }
+            let (oa, ob) = (va.octets(), vb.octets());
+            oa[0] == ob[0] && oa[1] == ob[1]
+        }
+        (IpAddr::V6(va), IpAddr::V6(vb)) => {
+            if va.is_loopback() && vb.is_loopback() {
+                return true;
+            }
+            va.segments()[..4] == vb.segments()[..4]
+        }
+        _ => false,
+    }
+}
+
+#[cfg(unix)]
+fn is_virtual_or_tunnel_ifname(name: &str) -> bool {
+    let prefixes = [
+        "utun", "tun", "tap", "zt", "wg", "tailscale", "ppp", "ipsec", "gif", "stf", "lo",
+        "docker", "br-", "veth", "vmnet", "vmenet", "vboxnet", "virbr", "awdl", "llw", "anpi",
+    ];
+    prefixes.iter().any(|p| name.starts_with(p))
+        || ["docker", "vmnet", "vmenet", "vbox", "clash", "mihomo", "sing", "zerotier", "tailscale"]
+            .iter()
+            .any(|k| name.contains(k))
+}
+
+/// Enumerate local physical RFC 1918 LAN IPv4 addresses on `port` (excluding VPN/TUN/overlay virtual NICs).
 pub fn local_lan_addrs(port: u16) -> Vec<SocketAddr> {
     let mut ips: Vec<(u8, IpAddr)> = Vec::new();
+    #[allow(unused_mut)]
+    let mut excluded_v4: HashSet<Ipv4Addr> = HashSet::new();
 
     #[cfg(unix)]
     {
@@ -172,31 +215,23 @@ pub fn local_lan_addrs(port: u16) -> Vec<SocketAddr> {
                         if fam == libc::AF_INET {
                             let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
                             let v4 = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-                            if !v4.is_loopback() && !v4.is_link_local() && !v4.is_unspecified() {
-                                let name = if !ifa.ifa_name.is_null() {
-                                    std::ffi::CStr::from_ptr(ifa.ifa_name)
-                                        .to_string_lossy()
-                                        .to_ascii_lowercase()
-                                } else {
-                                    String::new()
-                                };
+                            let name = if !ifa.ifa_name.is_null() {
+                                std::ffi::CStr::from_ptr(ifa.ifa_name)
+                                    .to_string_lossy()
+                                    .to_ascii_lowercase()
+                            } else {
+                                String::new()
+                            };
+                            if is_virtual_or_tunnel_ifname(&name) || !is_physical_lan_ipv4(v4) {
+                                excluded_v4.insert(v4);
+                            } else {
                                 let rank = if name.starts_with("en")
                                     || name.starts_with("eth")
                                     || name.starts_with("wlan")
                                 {
                                     0 // Physical LAN Wi-Fi / Ethernet first
-                                } else if name.starts_with("utun")
-                                    || name.starts_with("tun")
-                                    || name.starts_with("zt")
-                                {
-                                    1 // Overlay networks
-                                } else if ["docker", "vmnet", "vmenet", "bridge", "awdl", "llw"]
-                                    .iter()
-                                    .any(|k| name.contains(k))
-                                {
-                                    3
                                 } else {
-                                    2
+                                    1
                                 };
                                 ips.push((rank, IpAddr::V4(v4)));
                             }
@@ -209,13 +244,14 @@ pub fn local_lan_addrs(port: u16) -> Vec<SocketAddr> {
         }
     }
 
-    // Fallback & primary route check on all OSes (including Windows).
+    // Primary outbound route check (only accepted if it resolves to a non-excluded RFC 1918 LAN IP).
     if let Ok(s) = std::net::UdpSocket::bind("0.0.0.0:0") {
         if s.connect("198.51.100.1:80").is_ok() {
             if let Ok(local) = s.local_addr() {
-                let ip = local.ip();
-                if !ip.is_loopback() && !ip.is_unspecified() {
-                    ips.insert(0, (0, ip));
+                if let IpAddr::V4(v4) = local.ip() {
+                    if is_physical_lan_ipv4(v4) && !excluded_v4.contains(&v4) {
+                        ips.insert(0, (0, IpAddr::V4(v4)));
+                    }
                 }
             }
         }
@@ -228,8 +264,15 @@ pub fn local_lan_addrs(port: u16) -> Vec<SocketAddr> {
             if let Ok(iter) = (host.as_str(), port).to_socket_addrs() {
                 for sa in iter {
                     if let IpAddr::V4(v4) = sa.ip() {
-                        if !v4.is_loopback() && !v4.is_link_local() && !v4.is_unspecified() {
-                            ips.push((1, IpAddr::V4(v4)));
+                        if is_physical_lan_ipv4(v4) {
+                            // Deprioritize typical Hyper-V / WSL / Docker host-only `.1` virtual bridge gateways.
+                            let oct = v4.octets();
+                            let rank = if oct[0] == 172 && (17..=31).contains(&oct[1]) && oct[3] == 1 {
+                                2
+                            } else {
+                                1
+                            };
+                            ips.push((rank, IpAddr::V4(v4)));
                         }
                     }
                 }
@@ -502,9 +545,10 @@ fn spawn_host_punch_burst(
     client_pub: Option<SocketAddr>,
     client_lan: Vec<SocketAddr>,
 ) {
+    let my_lan = local_lan_addrs(mux.local_socket_addr().port());
     let mut targets = Vec::new();
     for a in client_lan {
-        if !targets.contains(&a) {
+        if my_lan.iter().any(|m| same_lan_neighborhood(m.ip(), a.ip())) && !targets.contains(&a) {
             targets.push(a);
         }
     }
@@ -528,7 +572,12 @@ fn spawn_host_punch_burst(
             for &dst in &targets {
                 let _ = mux.send_signal(&probe, dst).await;
             }
-            let wait = tokio::time::Instant::now() + Duration::from_millis(100);
+            let gap = if seq < 4 {
+                Duration::from_millis(25)
+            } else {
+                Duration::from_millis(100)
+            };
+            let wait = tokio::time::Instant::now() + gap;
             while let Ok(Ok((peer, raw))) = tokio::time::timeout_at(wait, rx.recv()).await {
                 if let Ok(WireFrame::Direct(DirectFrame::PunchAck { req_id: r, .. })) =
                     parse_wire_frame(&raw)
@@ -1056,5 +1105,39 @@ async fn run_single_relay_worker(
                 tokio::time::sleep(Duration::from_secs(8)).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lan_filters_exclude_overlays_cgnat_fake_ip_and_cross_subnet_vpn() {
+        // Real RFC 1918 LAN IPs
+        assert!(is_physical_lan_ipv4("192.168.31.10".parse().unwrap()));
+        assert!(is_physical_lan_ipv4("10.0.1.5".parse().unwrap()));
+        assert!(is_physical_lan_ipv4("172.16.4.9".parse().unwrap()));
+
+        // Tailscale / EasyTier CGNAT (100.64/10), Clash Fake-IP (198.18/15), Radmin (26/8) must NOT be treated as LAN!
+        assert!(!is_physical_lan_ipv4("100.88.12.34".parse().unwrap()));
+        assert!(!is_physical_lan_ipv4("198.18.0.1".parse().unwrap()));
+        assert!(!is_physical_lan_ipv4("26.10.20.30".parse().unwrap()));
+        assert!(!is_physical_lan_ipv4("127.0.0.1".parse().unwrap()));
+
+        // Same Wi-Fi / LAN neighborhood
+        assert!(same_lan_neighborhood(
+            "192.168.31.15".parse().unwrap(),
+            "192.168.31.88".parse().unwrap()
+        ));
+        // Home Wi-Fi (192.168.31.x) must NOT probe Company LAN/VPN (10.20.30.x or 172.20.1.x)!
+        assert!(!same_lan_neighborhood(
+            "192.168.31.15".parse().unwrap(),
+            "10.20.30.40".parse().unwrap()
+        ));
+        assert!(!same_lan_neighborhood(
+            "192.168.31.15".parse().unwrap(),
+            "100.88.12.34".parse().unwrap()
+        ));
     }
 }

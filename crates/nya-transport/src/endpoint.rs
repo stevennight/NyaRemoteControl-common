@@ -14,8 +14,12 @@ pub fn transport_config() -> TransportConfig {
     let mut t = TransportConfig::default();
     t.keep_alive_interval(Some(Duration::from_secs(1)));
     t.max_idle_timeout(Some(VarInt::from_u32(8_000).into()));
-    // Overlay networks (Tailscale etc.) often have an MTU of 1280.
+    // Overlay networks (Tailscale etc.) often have an MTU of 1280; cap PMTUD on native
+    // DF-capable sockets to 1380 so PPPoE (1492), IPv6 (1480), and tunnels never fragment.
     t.initial_mtu(1200);
+    let mut mtud = quinn::MtuDiscoveryConfig::default();
+    mtud.upper_bound(1380);
+    t.mtu_discovery_config(Some(mtud));
     t.max_concurrent_uni_streams(VarInt::from_u32(64));
     // USB tunnels and folder requests (one stream each, several at once).
     t.max_concurrent_bidi_streams(VarInt::from_u32(128));

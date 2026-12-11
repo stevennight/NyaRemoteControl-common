@@ -92,9 +92,17 @@ impl PathKind {
     /// Clamp a target video bitrate (in kbit/s) to 85% of the relay's session cap
     /// (reserving 15% headroom for Opus audio, control streams, and QUIC/relay headers).
     pub fn clamp_video_kbps(&self, requested_kbps: u32) -> u32 {
+        self.clamp_video_kbps_with_fec(requested_kbps, false)
+    }
+
+    /// Clamp a target video bitrate accounting for Reed-Solomon FEC parity overhead when
+    /// `fec_datagram` is active (up to +50% parity -> 56% * 1.50 = 84% of relay cap),
+    /// preventing FEC expansion from exceeding the relay's token bucket.
+    pub fn clamp_video_kbps_with_fec(&self, requested_kbps: u32, fec_datagram: bool) -> u32 {
         match self.relay_cap_kbps() {
             Some(cap) => {
-                let ceiling = ((cap as u64 * 85) / 100).max(500) as u32;
+                let pct = if fec_datagram { 56u64 } else { 85u64 };
+                let ceiling = ((cap as u64 * pct) / 100).max(500) as u32;
                 requested_kbps.min(ceiling)
             }
             None => requested_kbps,
@@ -656,6 +664,9 @@ impl AsyncUdpSocket for MuxUdpSocket {
     }
 
     fn may_fragment(&self) -> bool {
-        false
+        // `MuxUdpSocket` uses a standard cross-platform UDP socket without `IP_DONTFRAGMENT`
+        // and prepends a 9-byte `0x1A` header on relayed packets. Returning `true` disables
+        // `quinn` PMTUD probes up to 1452 bytes that would otherwise silently IP-fragment.
+        true
     }
 }

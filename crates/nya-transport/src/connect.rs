@@ -23,7 +23,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::endpoint::{connect as quic_connect, resolve};
 use crate::identity::{Fingerprint, Identity};
 use crate::mux::{canonical_addr, MuxUdpSocket, PathKind};
-use crate::relay_host::{local_lan_addrs, RelayTcpConn};
+use crate::relay_host::{local_lan_addrs, same_lan_neighborhood, RelayTcpConn};
 use crate::tcptunnel;
 
 /// Prefix used on `HostEntry.address` for devices saved purely by `Fingerprint` (no manual IP).
@@ -589,6 +589,7 @@ pub async fn connect_smart(plan: ConnectPlan, id: &Identity) -> Result<OpenedSes
         TransportPref::Tcp | TransportPref::Auto { prefer_tcp: true }
     );
     let mut pending_direct_tcp = Vec::new();
+    let mut udp_race_tasks = tokio::task::JoinSet::<Result<OpenedSession>>::new();
 
     if !direct_addrs.is_empty() {
         for &addr in &direct_addrs {
@@ -600,7 +601,7 @@ pub async fn connect_smart(plan: ConnectPlan, id: &Identity) -> Result<OpenedSes
                 }
             } else {
                 let (m, e, id_c) = (mux.clone(), ep.clone(), id.clone());
-                tasks.spawn(async move {
+                udp_race_tasks.spawn(async move {
                     try_direct_udp(m, e, addr, id_c, inferred_fp, PathKind::DirectUdp).await
                 });
                 if matches!(plan.transport, TransportPref::Auto { .. }) {
@@ -613,17 +614,23 @@ pub async fn connect_smart(plan: ConnectPlan, id: &Identity) -> Result<OpenedSes
         if !relays.is_empty() {
             let tier1_deadline = tokio::time::Instant::now() + DIRECT_HEAD_START;
             loop {
-                if tasks.is_empty() {
+                if tasks.is_empty() && udp_race_tasks.is_empty() {
                     break;
                 }
-                match tokio::time::timeout_at(tier1_deadline, tasks.join_next()).await {
-                    Ok(Some(Ok(Ok(win)))) => {
+                let next_res = tokio::select! {
+                    Some(r) = tasks.join_next(), if !tasks.is_empty() => Some(r),
+                    Some(r) = udp_race_tasks.join_next(), if !udp_race_tasks.is_empty() => Some(r),
+                    _ = tokio::time::sleep_until(tier1_deadline) => None,
+                };
+                match next_res {
+                    Some(Ok(Ok(win))) => {
                         tasks.abort_all();
+                        udp_race_tasks.abort_all();
                         return Ok(win);
                     }
-                    Ok(Some(Ok(Err(e)))) => errors.push(format!("{e:#}")),
-                    Ok(Some(Err(_))) => {}
-                    Ok(None) | Err(_) => break,
+                    Some(Ok(Err(e))) => errors.push(format!("{e:#}")),
+                    Some(Err(_)) => {}
+                    None => break,
                 }
             }
         }
@@ -634,17 +641,23 @@ pub async fn connect_smart(plan: ConnectPlan, id: &Identity) -> Result<OpenedSes
         if !pending_direct_tcp.is_empty() {
             let head_deadline = tokio::time::Instant::now() + DIRECT_TCP_HEAD_START;
             loop {
-                if tasks.is_empty() {
+                if tasks.is_empty() && udp_race_tasks.is_empty() {
                     break;
                 }
-                match tokio::time::timeout_at(head_deadline, tasks.join_next()).await {
-                    Ok(Some(Ok(Ok(win)))) => {
+                let next_res = tokio::select! {
+                    Some(r) = tasks.join_next(), if !tasks.is_empty() => Some(r),
+                    Some(r) = udp_race_tasks.join_next(), if !udp_race_tasks.is_empty() => Some(r),
+                    _ = tokio::time::sleep_until(head_deadline) => None,
+                };
+                match next_res {
+                    Some(Ok(Ok(win))) => {
                         tasks.abort_all();
+                        udp_race_tasks.abort_all();
                         return Ok(win);
                     }
-                    Ok(Some(Ok(Err(e)))) => errors.push(format!("{e:#}")),
-                    Ok(Some(Err(_))) => {}
-                    Ok(None) | Err(_) => break,
+                    Some(Ok(Err(e))) => errors.push(format!("{e:#}")),
+                    Some(Err(_)) => {}
+                    None => break,
                 }
             }
             for (addr, is_tcp) in pending_direct_tcp.drain(..) {
@@ -653,17 +666,22 @@ pub async fn connect_smart(plan: ConnectPlan, id: &Identity) -> Result<OpenedSes
                     tasks.spawn(async move { try_direct_tcp(addr, id_c, inferred_fp).await });
                 } else {
                     let (m, e) = (mux.clone(), ep.clone());
-                    tasks.spawn(async move {
+                    udp_race_tasks.spawn(async move {
                         try_direct_udp(m, e, addr, id_c, inferred_fp, PathKind::DirectUdp).await
                     });
                 }
             }
         }
-        while let Some(joined) = tasks.join_next().await {
+        while !tasks.is_empty() || !udp_race_tasks.is_empty() {
+            let joined = tokio::select! {
+                Some(r) = tasks.join_next(), if !tasks.is_empty() => r,
+                Some(r) = udp_race_tasks.join_next(), if !udp_race_tasks.is_empty() => r,
+            };
             if let Ok(res) = joined {
                 match res {
                     Ok(win) => {
                         tasks.abort_all();
+                        udp_race_tasks.abort_all();
                         return Ok(win);
                     }
                     Err(e) => errors.push(format!("{e:#}")),
@@ -682,6 +700,7 @@ pub async fn connect_smart(plan: ConnectPlan, id: &Identity) -> Result<OpenedSes
     let mut online_relays: Vec<(u128, ResolvedRelay, NatHint)> = Vec::new();
     let mut client_observed_ports: HashMap<std::net::IpAddr, u16> = HashMap::new();
     let mut spawned_addrs: Vec<SocketAddr> = direct_addrs.clone();
+    let mut punch_hits: HashMap<SocketAddr, u32> = HashMap::new();
 
     // Answer incoming `PunchProbe` from host with `PunchAck` + trigger QUIC connect on new peer!
     let (punch_hit_tx, mut punch_hit_rx) = tokio::sync::mpsc::unbounded_channel::<SocketAddr>();
@@ -749,7 +768,7 @@ pub async fn connect_smart(plan: ConnectPlan, id: &Identity) -> Result<OpenedSes
     let mut probe_tasks = Vec::new();
 
     let result: Result<OpenedSession> = 'race: loop {
-        if relay_started && tasks.is_empty() {
+        if relay_started && tasks.is_empty() && udp_race_tasks.is_empty() {
             break 'race Err(anyhow!(
                 "所有路径均无法连接（{}）",
                 if errors.is_empty() {
@@ -770,9 +789,26 @@ pub async fn connect_smart(plan: ConnectPlan, id: &Identity) -> Result<OpenedSes
                 }
             }
 
-            Some(hit_peer) = punch_hit_rx.recv() => {
+            Some(joined) = udp_race_tasks.join_next(), if !udp_race_tasks.is_empty() => {
+                if let Ok(res) = joined {
+                    match res {
+                        Ok(win) => break 'race Ok(win),
+                        Err(e) => errors.push(format!("{e:#}")),
+                    }
+                }
+            }
+
+            Some(hit_peer) = punch_hit_rx.recv(), if !relay_started => {
                 let canon = canonical_addr(hit_peer);
-                if !spawned_addrs.contains(&canon) {
+                let hits = {
+                    let c = punch_hits.entry(canon).or_insert(0);
+                    *c += 1;
+                    *c
+                };
+                // Require 2 confirmed bidirectional probe/ack packets on public WAN so a 90%-loss
+                // fluke pinhole never starts QUIC and hijacks the session over a healthy relay.
+                let needed = if is_lan_ip(canon.ip()) { 1 } else { 2 };
+                if hits >= needed && !spawned_addrs.contains(&canon) {
                     spawned_addrs.push(canon);
                     let path = if is_lan_ip(canon.ip()) {
                         PathKind::DirectUdp
@@ -781,13 +817,13 @@ pub async fn connect_smart(plan: ConnectPlan, id: &Identity) -> Result<OpenedSes
                         PathKind::HolePunchedUdp
                     };
                     let (m, e, id_c) = (mux.clone(), ep.clone(), id.clone());
-                    tasks.spawn(async move {
+                    udp_race_tasks.spawn(async move {
                         try_direct_udp(m, e, canon, id_c, Some(target_fp), path).await
                     });
                 }
             }
 
-            Ok((peer, raw)) = sig_rx.recv(), if !prefer_direct_tcp => {
+            Ok((peer, raw)) = sig_rx.recv(), if !prefer_direct_tcp && !relay_started => {
                 let Some(r_node) = relays.iter().find(|r| r.addr == peer).cloned() else {
                     continue;
                 };
@@ -814,21 +850,26 @@ pub async fn connect_smart(plan: ConnectPlan, id: &Identity) -> Result<OpenedSes
                 }
                 online_relays.push((rtt, r_node, host_nat_hint));
 
-                // 1. Fresh LAN addresses reported by host: probe immediately (same-Wi-Fi roaming!).
+                // 1. Fresh physical LAN addresses reported by host: ONLY probe when on the same local
+                //    LAN neighborhood as one of `client_lan` (never dial across unrelated subnets into a slow VPN/overlay).
                 if plan.route_mode == RouteMode::Auto {
                     for lan_a in host_lan_addrs {
                         let canon = canonical_addr(lan_a);
-                        if !spawned_addrs.contains(&canon) {
+                        let same_lan = client_lan
+                            .iter()
+                            .any(|c| same_lan_neighborhood(c.ip(), canon.ip()));
+                        if same_lan && !spawned_addrs.contains(&canon) {
                             spawned_addrs.push(canon);
                             let (m, e, id_c) = (mux.clone(), ep.clone(), id.clone());
-                            tasks.spawn(async move {
+                            udp_race_tasks.spawn(async move {
                                 try_direct_udp(m, e, canon, id_c, Some(target_fp), PathKind::DirectUdp).await
                             });
                         }
                     }
                 }
 
-                // 2. Send continuous `PunchProbe` bursts towards `host_pub_addr` (and kick off QUIC after opening NAT pinhole).
+                // 2. Send continuous `PunchProbe` bursts towards `host_pub_addr`.
+                //    QUIC handshake is ONLY launched once `punch_hit_rx` confirms actual bidirectional packets!
                 if let Some(hpub) = host_pub_addr.map(canonical_addr) {
                     mux.mark_hole_punched(hpub);
                     let mux_b = mux.clone();
@@ -840,20 +881,14 @@ pub async fn connect_smart(plan: ConnectPlan, id: &Identity) -> Result<OpenedSes
                                 seq,
                             });
                             let _ = mux_b.send_signal(&pkt, hpub).await;
-                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            let gap = if seq < 4 {
+                                Duration::from_millis(25)
+                            } else {
+                                Duration::from_millis(100)
+                            };
+                            tokio::time::sleep(gap).await;
                         }
                     }));
-                    // Also launch QUIC handshake right after the initial pinhole packet goes out
-                    // (QUIC Initial packets themselves also punch/maintain the NAT mapping!).
-                    if !spawned_addrs.contains(&hpub) {
-                        spawned_addrs.push(hpub);
-                        let (m, e, id_c) = (mux.clone(), ep.clone(), id.clone());
-                        tasks.spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(45)).await;
-                            let path = if is_lan_ip(hpub.ip()) { PathKind::DirectUdp } else { PathKind::HolePunchedUdp };
-                            try_direct_udp(m, e, hpub, id_c, Some(target_fp), path).await
-                        });
-                    }
                 }
 
                 // 3. Fast-relay shortcut (~300ms): double-Symmetric NAT or TCP-only host cannot UDP punch.
@@ -875,6 +910,14 @@ pub async fn connect_smart(plan: ConnectPlan, id: &Identity) -> Result<OpenedSes
 
             _ = tokio::time::sleep_until(tier3_at), if !relay_started => {
                 relay_started = true;
+                // Hard cutoff: any direct-UDP or P2P hole-punch attempt that failed to even complete
+                // handshake within `RELAY_FALLBACK_DELAY` (2.2s) is dead or severely lossy — abort it
+                // immediately so a 2.5s 85%-loss zombie never beats the healthy relay fallback.
+                udp_race_tasks.abort_all();
+                for t in probe_tasks.drain(..) {
+                    t.abort();
+                }
+
                 // Spawn delayed direct TCP/UDP backups if any.
                 for (addr, is_tcp) in pending_direct_tcp.drain(..) {
                     let id_c = id.clone();
@@ -927,6 +970,7 @@ pub async fn connect_smart(plan: ConnectPlan, id: &Identity) -> Result<OpenedSes
         t.abort();
     }
     tasks.abort_all();
+    udp_race_tasks.abort_all();
     result.map(|mut win| {
         if win.path.is_relayed() && !prefer_direct_tcp && plan.route_mode != RouteMode::Relay {
             win.p2p_fallback_notice = Some(format!(
