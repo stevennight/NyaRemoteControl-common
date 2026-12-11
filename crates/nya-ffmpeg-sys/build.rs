@@ -20,13 +20,20 @@ fn main() {
         );
     }
     println!("cargo:rustc-link-search=native={}", lib.display());
+    // Also add `bin` so Cargo puts the runtime FFmpeg DLLs on PATH during `cargo test` / `cargo run`
+    // (including Cargo 1.95+'s per-crate `build/<pkg>/<hash>/out` test executable layout).
+    println!("cargo:rustc-link-search=native={}", bin.display());
     println!("cargo:rustc-link-lib=dylib=avcodec");
     println!("cargo:rustc-link-lib=dylib=avutil");
     println!("cargo:bin_dir={}", bin.display());
 
-    // OUT_DIR = <target>/<profile>/build/<pkg>-<hash>/out
+    // OUT_DIR = <target>/<profile>/build/<pkg>-<hash>/out (or build/<pkg>/<hash>/out on Cargo 1.95+)
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    if let Some(profile_dir) = out.ancestors().nth(3) {
+    let profile_dir = out
+        .ancestors()
+        .find(|p| p.file_name().is_some_and(|n| n == "build"))
+        .and_then(|b| b.parent());
+    if let Some(profile_dir) = profile_dir {
         copy_dlls(&bin, profile_dir);
         copy_dlls(&bin, &profile_dir.join("deps"));
     }
