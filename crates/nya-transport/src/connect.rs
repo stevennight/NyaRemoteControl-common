@@ -12,11 +12,12 @@ use anyhow::{anyhow, bail, Result};
 use nya_relay_proto::{
     encode_direct_frame, encode_signal_msg, is_lan_ip, parse_wire_frame, unix_now_secs,
     verify_and_decode_auth, DirectFrame, DiscoveryCrypto, NatHint, RelayNodeConfig,
-    RelayNodeStatus, RouteMode, SignalMsg, WireFrame, DEFAULT_RELAY_PORT,
+    RelayNodeStatus, RouteMode, SignalMsg, WireFrame, DEFAULT_RELAY_PORT, TCP_SIGNAL_PREAMBLE,
 };
 use quinn::{Connection, Endpoint};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::endpoint::{connect as quic_connect, resolve};
 use crate::identity::{Fingerprint, Identity};
@@ -140,6 +141,20 @@ async fn resolve_and_rank_targets(targets: &[String], default_port: u16) -> Vec<
     lan
 }
 
+/// True for RFC 2544 `198.18.0.0/15` (used by `MuxUdpSocket` virtual relay peers and
+/// proxy tools' TUN Fake-IPs like Clash/Mihomo); never cache these as `last_direct_addr`.
+fn is_virtual_or_fake_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 198 && (o[1] & 0xfe) == 18
+        }
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .is_some_and(|v4| is_virtual_or_fake_ip(std::net::IpAddr::V4(v4))),
+    }
+}
+
 async fn try_direct_udp(
     mux: Arc<MuxUdpSocket>,
     ep: Endpoint,
@@ -155,7 +170,9 @@ async fn try_direct_udp(
     )
     .await
     .map_err(|_| anyhow!("UDP 连接 {addr} 超时"))??;
-    let direct_addr = matches!(path, PathKind::DirectUdp).then_some(canonical_addr(addr));
+    let canon = canonical_addr(addr);
+    let direct_addr = (matches!(path, PathKind::DirectUdp) && !is_virtual_or_fake_ip(canon.ip()))
+        .then_some(canon);
     Ok(OpenedSession {
         endpoint: ep,
         conn,
@@ -174,11 +191,12 @@ async fn try_direct_tcp(
     let conn = tokio::time::timeout(Duration::from_secs(7), quic_connect(&ep, addr, &id, pinned))
         .await
         .map_err(|_| anyhow!("TCP 连接 {addr} 超时"))??;
+    let canon = canonical_addr(addr);
     Ok(OpenedSession {
         endpoint: ep,
         conn,
         path: PathKind::DirectTcp,
-        direct_addr: Some(canonical_addr(addr)),
+        direct_addr: (!is_virtual_or_fake_ip(canon.ip())).then_some(canon),
         keepalive: None,
     })
 }
@@ -918,6 +936,12 @@ async fn probe_one_relay(
         "0.0.0.0:0".parse().unwrap()
     };
 
+    let mut rtt_ms = None;
+    let mut via_tcp = false;
+    let mut got_list = disc.is_none();
+    let mut hosts = Vec::new();
+
+    // 1. Fast UDP probe (700ms window): measures real UDP RTT and handles single-packet ListGroupReply.
     if let Ok(sock) = tokio::net::UdpSocket::bind(bind_any).await {
         let ping_nonce = rand::thread_rng().next_u64();
         let ping_pkt = encode_signal_msg(&token, &SignalMsg::Ping { nonce: ping_nonce });
@@ -928,10 +952,7 @@ async fn probe_one_relay(
             let _ = sock.send_to(&list_pkt, addr).await;
         }
 
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
-        let mut rtt_ms = None;
-        let mut got_list = disc.is_none();
-        let mut hosts = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(700);
         let mut buf = [0u8; 32768];
 
         while !(rtt_ms.is_some() && got_list) {
@@ -962,41 +983,99 @@ async fn probe_one_relay(
                     if rtt_ms.is_none() {
                         rtt_ms = Some(t0.elapsed().as_millis().max(1) as u32);
                     }
-                    if let Some(d) = &disc {
-                        for rec in entries {
-                            if let Ok(card) = d.decrypt_card(&rec.fingerprint, &rec.ciphertext) {
-                                let fp = Fingerprint(rec.fingerprint);
-                                hosts.push(DiscoveredHost {
-                                    fingerprint: fp.to_hex(),
-                                    fingerprint_short: fp.short(),
-                                    name: card.server_name,
-                                    platform: card.platform,
-                                    lan_addrs: card
-                                        .lan_addrs
-                                        .into_iter()
-                                        .map(|a| a.to_string())
-                                        .collect(),
-                                    relay: srv.clone(),
-                                });
-                            }
-                        }
-                    }
+                    decrypt_discovered_entries(disc.as_deref(), entries, &srv, &mut hosts);
                 }
                 _ => {}
             }
         }
+    }
 
-        if let Some(rtt) = rtt_ms {
-            return (
-                RelayNodeStatus {
-                    server: srv,
-                    state: "online".into(),
-                    rtt_ms: Some(rtt),
-                    message: format!("在线 · {rtt} ms"),
-                },
-                hosts,
-            );
+    // 2. TCP `NYARLY1` fallback: runs whenever UDP `Ping` failed (e.g. carrier/firewall blocks UDP)
+    // OR UDP `ListGroupReply` didn't arrive (e.g. >1472B fragmented UDP dropped by NAT/mobile/TUN).
+    if rtt_ms.is_none() || !got_list {
+        let tcp_deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
+        if let Ok(Ok(mut tcp)) =
+            tokio::time::timeout_at(tcp_deadline, tokio::net::TcpStream::connect(addr)).await
+        {
+            let _ = tcp.set_nodelay(true);
+            let t0 = Instant::now();
+            let ping_nonce = rand::thread_rng().next_u64();
+            let mut ok = tcp.write_all(&TCP_SIGNAL_PREAMBLE).await.is_ok();
+            if ok && rtt_ms.is_none() {
+                let pkt = encode_signal_msg(&token, &SignalMsg::Ping { nonce: ping_nonce });
+                ok = write_tcp_frame(&mut tcp, &pkt).await;
+            }
+            if ok && !got_list {
+                if let Some(d) = &disc {
+                    let pkt =
+                        encode_signal_msg(&token, &SignalMsg::ListGroup { group_id: d.group_id });
+                    ok = write_tcp_frame(&mut tcp, &pkt).await;
+                }
+            }
+            if ok {
+                while !(rtt_ms.is_some() && got_list) {
+                    let Ok(Some(frame)) =
+                        tokio::time::timeout_at(tcp_deadline, read_tcp_frame(&mut tcp)).await
+                    else {
+                        break;
+                    };
+                    let Ok(WireFrame::AuthRaw {
+                        unix_sec,
+                        nonce,
+                        mac,
+                        body,
+                    }) = parse_wire_frame(&frame)
+                    else {
+                        continue;
+                    };
+                    let Ok((_, msg)) = verify_and_decode_auth(
+                        [token.as_str()],
+                        unix_now_secs(),
+                        unix_sec,
+                        &nonce,
+                        &mac,
+                        body,
+                    ) else {
+                        continue;
+                    };
+                    match msg {
+                        SignalMsg::Pong { nonce, .. } if nonce == ping_nonce => {
+                            if rtt_ms.is_none() {
+                                rtt_ms = Some(t0.elapsed().as_millis().max(1) as u32);
+                                via_tcp = true;
+                            }
+                        }
+                        SignalMsg::ListGroupReply { entries } => {
+                            got_list = true;
+                            if rtt_ms.is_none() {
+                                rtt_ms = Some(t0.elapsed().as_millis().max(1) as u32);
+                                via_tcp = true;
+                            }
+                            decrypt_discovered_entries(disc.as_deref(), entries, &srv, &mut hosts);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let _ = tcp.shutdown().await;
         }
+    }
+
+    if let Some(rtt) = rtt_ms {
+        let message = if via_tcp {
+            format!("在线 (TCP) · {rtt} ms")
+        } else {
+            format!("在线 · {rtt} ms")
+        };
+        return (
+            RelayNodeStatus {
+                server: srv,
+                state: "online".into(),
+                rtt_ms: Some(rtt),
+                message,
+            },
+            hosts,
+        );
     }
 
     (
@@ -1008,4 +1087,47 @@ async fn probe_one_relay(
         },
         Vec::new(),
     )
+}
+
+fn decrypt_discovered_entries(
+    disc: Option<&DiscoveryCrypto>,
+    entries: Vec<nya_relay_proto::OnlineGroupRecord>,
+    srv: &str,
+    hosts: &mut Vec<DiscoveredHost>,
+) {
+    let Some(d) = disc else {
+        return;
+    };
+    for rec in entries {
+        if let Ok(card) = d.decrypt_card(&rec.fingerprint, &rec.ciphertext) {
+            let fp = Fingerprint(rec.fingerprint);
+            hosts.push(DiscoveredHost {
+                fingerprint: fp.to_hex(),
+                fingerprint_short: fp.short(),
+                name: card.server_name,
+                platform: card.platform,
+                lan_addrs: card.lan_addrs.into_iter().map(|a| a.to_string()).collect(),
+                relay: srv.to_owned(),
+            });
+        }
+    }
+}
+
+async fn write_tcp_frame(tcp: &mut tokio::net::TcpStream, pkt: &[u8]) -> bool {
+    if pkt.len() > u16::MAX as usize {
+        return false;
+    }
+    tcp.write_all(&(pkt.len() as u16).to_be_bytes())
+        .await
+        .is_ok()
+        && tcp.write_all(pkt).await.is_ok()
+}
+
+async fn read_tcp_frame(tcp: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
+    let mut hdr = [0u8; 2];
+    tcp.read_exact(&mut hdr).await.ok()?;
+    let len = u16::from_be_bytes(hdr) as usize;
+    let mut buf = vec![0u8; len];
+    tcp.read_exact(&mut buf).await.ok()?;
+    Some(buf)
 }
