@@ -81,6 +81,8 @@
     ['relay', '强制服务器中继', '跳过直连和打洞，直接走延迟最低的中继节点（适合劣质 NAT 打洞高丢包网络）'],
   ];
   const routeHelp = $derived(routes.find((p) => p[0] === (d.route_mode ?? 'auto'))?.[2] ?? '');
+  const enabledRelays = $derived((cs.relays ?? []).filter((r) => r.enabled && r.server.trim()));
+  const relayStatusMap = $derived(new Map((cs.relay_status ?? []).map((s) => [s.server, s])));
   const connections = [
     ['auto', '自动', '优先 UDP；UDP 连不上或丢包严重时改用 TCP，UDP 恢复后自动换回'],
     ['udp', '仅 UDP', '延迟最低；网络限制 UDP 时可能连不上或卡顿'],
@@ -230,6 +232,26 @@
         {#each routes as [v, l] (v)}<option value={v}>{l}</option>{/each}
       </select>
     </div>
+    {#if enabledRelays.length > 0 && (d.route_mode ?? 'auto') !== 'direct'}
+      <div class="field">
+        <div class="text">
+          <b>中继服务器</b>
+          <span>{(d.route_mode ?? 'auto') === 'relay' ? '强制中继时使用的服务器；自动则会选择最快连通的节点' : 'P2P 打洞未通需要中继兜底时优先使用的服务器'}</span>
+        </div>
+        <select
+          class="input"
+          value={d.preferred_relay ?? ''}
+          onchange={(e) => (d.preferred_relay = (e.currentTarget as HTMLSelectElement).value)}
+          aria-label="中继服务器"
+        >
+          <option value="">自动（延迟最低）</option>
+          {#each enabledRelays as r (r.server)}
+            {@const st = relayStatusMap.get(r.server) ?? relayStatusMap.get(`${r.server}:47101`)}
+            <option value={r.server}>{r.server}{st?.rtt_ms != null ? ` (${st.rtt_ms} ms)` : ''}</option>
+          {/each}
+        </select>
+      </div>
+    {/if}
     <div class="field">
       <div class="text"><b>连接方式</b><span>{connectionHelp}</span></div>
       <select class="input" bind:value={d.transport} aria-label="连接方式">

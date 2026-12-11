@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Result};
 use nya_relay_proto::{
     encode_direct_frame, encode_signal_msg, is_lan_ip, parse_wire_frame, unix_now_secs,
-    verify_and_decode_auth, DirectFrame, DiscoveryCrypto, NatHint, RelayNodeConfig,
-    RelayNodeStatus, RouteMode, SignalMsg, WireFrame, DEFAULT_RELAY_PORT, TCP_SIGNAL_PREAMBLE,
+    verify_and_decode_auth, with_default_port, DirectFrame, DiscoveryCrypto, NatHint,
+    RelayNodeConfig, RelayNodeStatus, RouteMode, SignalMsg, WireFrame, DEFAULT_RELAY_PORT,
+    TCP_SIGNAL_PREAMBLE,
 };
 use quinn::{Connection, Endpoint};
 use rand::RngCore;
@@ -66,6 +67,8 @@ pub struct ConnectPlan {
     pub relays: Vec<RelayNodeConfig>,
     /// Routing strategy (`Auto` / `Direct` / `P2p` / `Relay`).
     pub route_mode: RouteMode,
+    /// Optional preferred relay server (`host` or `host:port`); empty/None = auto (lowest RTT).
+    pub preferred_relay: Option<String>,
     /// Underlying UDP/TCP transport preference.
     pub transport: TransportPref,
 }
@@ -78,6 +81,8 @@ pub struct OpenedSession {
     pub direct_addr: Option<SocketAddr>,
     /// Keeps an active TCP relay transport alive for the lifetime of the QUIC connection.
     pub keepalive: Option<Arc<dyn Send + Sync>>,
+    /// Non-empty when P2P hole-punching failed and the session fell back to a relay node.
+    pub p2p_fallback_notice: Option<String>,
 }
 
 /// Format a placeholder address key for a host that only has a `Fingerprint` and no static IP.
@@ -179,6 +184,7 @@ async fn try_direct_udp(
         path,
         direct_addr,
         keepalive: None,
+        p2p_fallback_notice: None,
     })
 }
 
@@ -198,6 +204,7 @@ async fn try_direct_tcp(
         path: PathKind::DirectTcp,
         direct_addr: (!is_virtual_or_fake_ip(canon.ip())).then_some(canon),
         keepalive: None,
+        p2p_fallback_notice: None,
     })
 }
 
@@ -325,6 +332,7 @@ async fn try_relay_via_node(
                     },
                     direct_addr: None,
                     keepalive: None,
+                    p2p_fallback_notice: None,
                 });
             }
         }
@@ -401,6 +409,7 @@ async fn try_relay_via_node(
         },
         direct_addr: None,
         keepalive: Some(keepalive),
+        p2p_fallback_notice: None,
     })
 }
 
@@ -454,6 +463,16 @@ pub async fn connect_smart(plan: ConnectPlan, id: &Identity) -> Result<OpenedSes
     let mut tasks = tokio::task::JoinSet::<Result<OpenedSession>>::new();
     let mut errors: Vec<String> = Vec::new();
 
+    let preferred_relay_norm = plan
+        .preferred_relay
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| with_default_port(s, DEFAULT_RELAY_PORT));
+    let matches_preferred = |r: &ResolvedRelay, pref: &str| {
+        r.server_label.eq_ignore_ascii_case(pref) || r.cfg.server.trim().eq_ignore_ascii_case(pref)
+    };
+
     // ---- Mode: Force Relay Only ---------------------------------------------
     if plan.route_mode == RouteMode::Relay {
         let Some(target_fp) = inferred_fp else {
@@ -462,7 +481,19 @@ pub async fn connect_smart(plan: ConnectPlan, id: &Identity) -> Result<OpenedSes
         if relays.is_empty() {
             bail!("未配置可用的中继服务器");
         }
-        for r in relays {
+        let target_relays: Vec<ResolvedRelay> = if let Some(ref pref) = preferred_relay_norm {
+            let matched: Vec<_> = relays
+                .into_iter()
+                .filter(|r| matches_preferred(r, pref))
+                .collect();
+            if matched.is_empty() {
+                bail!("指定的中继服务器 {pref} 未启用或无法解析");
+            }
+            matched
+        } else {
+            relays
+        };
+        for r in target_relays {
             let (m, e, id_c, tr) = (mux.clone(), ep.clone(), id.clone(), plan.transport);
             tasks.spawn(async move { try_relay_via_node(m, e, r, target_fp, id_c, tr).await });
         }
@@ -793,6 +824,13 @@ pub async fn connect_smart(plan: ConnectPlan, id: &Identity) -> Result<OpenedSes
                         ordered_relays.push(r.clone());
                     }
                 }
+                if let Some(ref pref) = preferred_relay_norm {
+                    if let Some(pos) = ordered_relays.iter().position(|r| matches_preferred(r, pref))
+                    {
+                        let chosen = ordered_relays.remove(pos);
+                        ordered_relays.insert(0, chosen);
+                    }
+                }
 
                 for (idx, r) in ordered_relays.into_iter().enumerate() {
                     let (m, e, id_c, tr) = (mux.clone(), ep.clone(), id.clone(), plan.transport);
@@ -813,7 +851,15 @@ pub async fn connect_smart(plan: ConnectPlan, id: &Identity) -> Result<OpenedSes
         t.abort();
     }
     tasks.abort_all();
-    result
+    result.map(|mut win| {
+        if win.path.is_relayed() && !matches!(plan.transport, TransportPref::Tcp) {
+            win.p2p_fallback_notice = Some(format!(
+                "P2P 打洞未通，已自动退回{}",
+                win.path.short_label()
+            ));
+        }
+        win
+    })
 }
 
 // ---- Zero-knowledge online device discovery & relay health check ------------

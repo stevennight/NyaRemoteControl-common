@@ -57,6 +57,28 @@ impl PathKind {
         matches!(self, Self::DirectTcp | Self::RelayedTcp { .. })
     }
 
+    pub fn is_relayed(&self) -> bool {
+        matches!(self, Self::RelayedUdp { .. } | Self::RelayedTcp { .. })
+    }
+
+    pub fn relay_server(&self) -> Option<&str> {
+        match self {
+            Self::RelayedUdp { relay, .. } | Self::RelayedTcp { relay, .. } => Some(relay.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Short human-readable Chinese label for window titles and status bars.
+    pub fn short_label(&self) -> String {
+        match self {
+            Self::DirectUdp => "UDP 直连".into(),
+            Self::DirectTcp => "TCP 直连".into(),
+            Self::HolePunchedUdp => "P2P 打洞".into(),
+            Self::RelayedUdp { relay, .. } => format!("中继 UDP · {relay}"),
+            Self::RelayedTcp { relay, .. } => format!("中继 TCP · {relay}"),
+        }
+    }
+
     /// Bandwidth cap advertised by `nya-relay` (in kbit/s), if relayed and rate-limited.
     pub fn relay_cap_kbps(&self) -> Option<u32> {
         match self {

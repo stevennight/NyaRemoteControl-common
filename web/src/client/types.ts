@@ -62,6 +62,8 @@ export type Defaults = {
   transport: string;
   /** Routing path preference: auto (Direct -> P2P -> Relay) | direct | p2p | relay. */
   route_mode?: string;
+  /** Preferred relay server address ('' = auto / lowest RTT). */
+  preferred_relay?: string;
   /** macOS client: swap Command and Control keys for this host. */
   swap_cmd_ctrl?: boolean;
 };
