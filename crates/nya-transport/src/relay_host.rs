@@ -14,7 +14,7 @@ use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 #[cfg(unix)]
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,10 +22,10 @@ use nya_relay_proto::{
     decode_relay_data, encode_direct_frame, encode_signal_msg, encode_signal_msg_with,
     is_relay_data_packet, is_signal_packet, parse_wire_frame, random_nonce, sign_registration,
     unix_now_secs, verify_and_decode_auth, DirectFrame, DiscoveryCard, DiscoveryCrypto, NatHint,
-    RelayNodeConfig, RelayNodeStatus, SignalMsg, WireFrame, DEFAULT_RELAY_PORT,
+    RelayNodeConfig, RelayNodeStatus, RelayTransport, SignalMsg, WireFrame, DEFAULT_RELAY_PORT,
     HEARTBEAT_INTERVAL_SECS, MAX_LAN_ADDRS, TCP_SIGNAL_PREAMBLE,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 
@@ -41,6 +41,8 @@ pub struct HostRelaySettings {
     /// `"windows"` | `"macos"`
     pub platform: String,
     pub listen_port: u16,
+    /// Host-to-relay transport mode (`Auto` / `Udp` / `Tcp`).
+    pub transport: RelayTransport,
 }
 
 /// Active TCP connection to a `nya-relay` node (`NYARLY1\0` framed).
@@ -48,6 +50,8 @@ pub(crate) struct RelayTcpConn {
     pub tx: mpsc::UnboundedSender<Vec<u8>>,
     pub queued: Arc<AtomicUsize>,
     pub sig_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    pub last_io_unix: Arc<AtomicU64>,
+    pub closed: Arc<AtomicBool>,
     writer_task: tokio::task::JoinHandle<()>,
     reader_task: tokio::task::JoinHandle<()>,
 }
@@ -65,12 +69,16 @@ impl RelayTcpConn {
             .await
             .map_err(|_| anyhow::anyhow!("TCP 连接中继 {relay_addr} 超时"))??;
         let _ = tcp.set_nodelay(true);
-        let (mut r, mut w) = tcp.into_split();
+        let (r_raw, mut w) = tcp.into_split();
         w.write_all(&TCP_SIGNAL_PREAMBLE).await?;
 
         let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let queued = Arc::new(AtomicUsize::new(0));
         let queued_w = queued.clone();
+        let last_io_unix = Arc::new(AtomicU64::new(unix_now_secs()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let last_io_w = last_io_unix.clone();
+        let closed_w = closed.clone();
 
         let writer_task = tokio::spawn(async move {
             let mut w = BufWriter::with_capacity(64 * 1024, w);
@@ -95,12 +103,17 @@ impl RelayTcpConn {
                 if !ok || w.flush().await.is_err() {
                     break;
                 }
+                last_io_w.store(unix_now_secs(), Ordering::Relaxed);
             }
+            closed_w.store(true, Ordering::Relaxed);
             let _ = w.shutdown().await;
         });
 
         let (sig_tx, sig_rx) = mpsc::unbounded_channel();
+        let last_io_r = last_io_unix.clone();
+        let closed_r = closed.clone();
         let reader_task = tokio::spawn(async move {
+            let mut r = BufReader::with_capacity(64 * 1024, r_raw);
             let mut len_buf = [0u8; 2];
             while r.read_exact(&mut len_buf).await.is_ok() {
                 let flen = u16::from_be_bytes(len_buf) as usize;
@@ -111,6 +124,7 @@ impl RelayTcpConn {
                 if r.read_exact(&mut frame).await.is_err() {
                     break;
                 }
+                last_io_r.store(unix_now_secs(), Ordering::Relaxed);
                 if is_relay_data_packet(&frame) {
                     if let Some((sid, quic_pkt)) = decode_relay_data(&frame) {
                         mux.feed_tcp_relay_packet(sid, quic_pkt.to_vec());
@@ -121,12 +135,15 @@ impl RelayTcpConn {
                     }
                 }
             }
+            closed_r.store(true, Ordering::Relaxed);
         });
 
         Ok(Self {
             tx,
             queued,
             sig_rx,
+            last_io_unix,
+            closed,
             writer_task,
             reader_task,
         })
@@ -240,6 +257,7 @@ struct SharedAgentState {
     /// Observed public UDP addresses reported by each distinct relay IP (for multi-relay NAT check).
     observed_ports: HashMap<IpAddr, u16>,
     recent_punch_reqs: VecDeque<u64>,
+    recent_relay_sessions: VecDeque<u64>,
 }
 
 impl SharedAgentState {
@@ -264,6 +282,17 @@ impl SharedAgentState {
             self.recent_punch_reqs.pop_front();
         }
         self.recent_punch_reqs.push_back(req_id);
+        true
+    }
+
+    fn mark_relay_session(&mut self, sid: u64) -> bool {
+        if self.recent_relay_sessions.contains(&sid) {
+            return false;
+        }
+        if self.recent_relay_sessions.len() >= 128 {
+            self.recent_relay_sessions.pop_front();
+        }
+        self.recent_relay_sessions.push_back(sid);
         true
     }
 }
@@ -530,6 +559,116 @@ fn build_discovery_payload(
     crypto.encrypt_card(host_fp, &card).ok()
 }
 
+/// Open a dedicated TCP relay stream (`NYARLY1`) for `sid`, bind it as the host leg on `nya-relay`,
+/// and clean up automatically once the QUIC session closes or goes idle.
+fn spawn_dedicated_tcp_relay_session(
+    mux: Arc<MuxUdpSocket>,
+    relay_addr: SocketAddr,
+    server_key: String,
+    token: String,
+    sid: u64,
+    relay_cap_kbps: u32,
+    fallback_udp: bool,
+    fallback_control_tcp: Option<(mpsc::UnboundedSender<Vec<u8>>, Arc<AtomicUsize>)>,
+) {
+    tokio::spawn(async move {
+        let cap_opt = (relay_cap_kbps > 0).then_some(relay_cap_kbps);
+        match RelayTcpConn::connect(relay_addr, mux.clone()).await {
+            Ok(mut sess_tcp) => {
+                mux.register_tcp_relay_session(
+                    sid,
+                    sess_tcp.tx.clone(),
+                    sess_tcp.queued.clone(),
+                    server_key,
+                    cap_opt,
+                );
+                let bind_pkt = encode_signal_msg(
+                    &token,
+                    &SignalMsg::RelayBind {
+                        session_id: sid,
+                        is_host: true,
+                    },
+                );
+                if !sess_tcp.send_control(bind_pkt) {
+                    mux.remove_relay_session(sid);
+                    return;
+                }
+                // Wait briefly for RelayBindAck to confirm session_id is still valid.
+                let ack_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                while let Ok(Some(raw)) =
+                    tokio::time::timeout_at(ack_deadline, sess_tcp.sig_rx.recv()).await
+                {
+                    if let Ok(WireFrame::AuthRaw {
+                        unix_sec,
+                        nonce: n,
+                        mac,
+                        body,
+                    }) = parse_wire_frame(&raw)
+                    {
+                        if let Ok((_, SignalMsg::RelayBindAck { session_id: s, ok })) =
+                            verify_and_decode_auth(
+                                [token.as_str()],
+                                unix_now_secs(),
+                                unix_sec,
+                                &n,
+                                &mac,
+                                body,
+                            )
+                        {
+                            if s == sid {
+                                if !ok {
+                                    mux.remove_relay_session(sid);
+                                    return;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                // Active QUIC connections exchange keep-alives every 1s (8s idle timeout).
+                // Tear down the dedicated TCP stream once idle for >45s or closed by relay.
+                let mut check = tokio::time::interval(Duration::from_secs(10));
+                check.tick().await;
+                loop {
+                    check.tick().await;
+                    if sess_tcp.closed.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let last = sess_tcp.last_io_unix.load(Ordering::Relaxed);
+                    if unix_now_secs().saturating_sub(last) > 45 {
+                        break;
+                    }
+                }
+                drop(sess_tcp);
+                mux.remove_relay_session(sid);
+            }
+            Err(_) => {
+                if let Some((ctrl_tx, ctrl_q)) = fallback_control_tcp {
+                    mux.register_tcp_relay_session(sid, ctrl_tx.clone(), ctrl_q, server_key, cap_opt);
+                    let bind_pkt = encode_signal_msg(
+                        &token,
+                        &SignalMsg::RelayBind {
+                            session_id: sid,
+                            is_host: true,
+                        },
+                    );
+                    let _ = ctrl_tx.send(bind_pkt);
+                } else if fallback_udp {
+                    mux.register_udp_relay_session(sid, relay_addr, server_key, cap_opt);
+                    let bind_pkt = encode_signal_msg(
+                        &token,
+                        &SignalMsg::RelayBind {
+                            session_id: sid,
+                            is_host: true,
+                        },
+                    );
+                    let _ = mux.send_signal(&bind_pkt, relay_addr).await;
+                }
+            }
+        }
+    });
+}
+
 async fn run_single_relay_worker(
     mux: Arc<MuxUdpSocket>,
     identity: Identity,
@@ -555,9 +694,7 @@ async fn run_single_relay_worker(
             continue;
         };
 
-        mux.allow_relay_peer(relay_addr, server_key.clone(), None);
-
-        // Step 1: Try UDP Registration (up to 3 attempts, 1.1s each).
+        // Step 1: Try UDP Registration (up to 3 attempts, 1.1s each) unless host forced TCP.
         let mut udp_reg = None;
         let mut auth_failed_msg = None;
         let mut sig_rx = mux.subscribe_signals();
@@ -567,7 +704,9 @@ async fn run_single_relay_worker(
             .inferred_multi_relay_nat()
             .unwrap_or(NatHint::Unknown);
 
-        for _ in 0..3 {
+        if cfg.transport != RelayTransport::Tcp {
+            mux.allow_relay_peer(relay_addr, server_key.clone(), None);
+            for _ in 0..3 {
             let lan_addrs = local_lan_addrs(cfg.listen_port);
             let ts = unix_now_secs();
             let nonce = random_nonce();
@@ -631,8 +770,9 @@ async fn run_single_relay_worker(
                     }
                 }
             }
-            if udp_reg.is_some() || auth_failed_msg.is_some() {
-                break;
+                if udp_reg.is_some() || auth_failed_msg.is_some() {
+                    break;
+                }
             }
         }
 
@@ -738,18 +878,38 @@ async fn run_single_relay_worker(
                                     );
                                 }
                             }
-                            SignalMsg::RelayIncoming { session_id: sid, relay_cap_kbps, .. } => {
-                                mux.register_udp_relay_session(
-                                    sid,
-                                    relay_addr,
-                                    server_key.clone(),
-                                    (relay_cap_kbps > 0).then_some(relay_cap_kbps),
-                                );
-                                let bind_pkt = encode_signal_msg(
-                                    &token,
-                                    &SignalMsg::RelayBind { session_id: sid, is_host: true },
-                                );
-                                let _ = mux.send_signal(&bind_pkt, relay_addr).await;
+                            SignalMsg::RelayIncoming {
+                                session_id: sid,
+                                relay_cap_kbps,
+                                prefer_tcp,
+                                ..
+                            } => {
+                                if prefer_tcp {
+                                    if shared.lock().unwrap().mark_relay_session(sid) {
+                                        spawn_dedicated_tcp_relay_session(
+                                            mux.clone(),
+                                            relay_addr,
+                                            server_key.clone(),
+                                            token.clone(),
+                                            sid,
+                                            relay_cap_kbps,
+                                            true,
+                                            None,
+                                        );
+                                    }
+                                } else {
+                                    mux.register_udp_relay_session(
+                                        sid,
+                                        relay_addr,
+                                        server_key.clone(),
+                                        (relay_cap_kbps > 0).then_some(relay_cap_kbps),
+                                    );
+                                    let bind_pkt = encode_signal_msg(
+                                        &token,
+                                        &SignalMsg::RelayBind { session_id: sid, is_host: true },
+                                    );
+                                    let _ = mux.send_signal(&bind_pkt, relay_addr).await;
+                                }
                             }
                             _ => {}
                         }
@@ -759,7 +919,18 @@ async fn run_single_relay_worker(
             continue;
         }
 
-        // Branch B: UDP blocked -> fallback to persistent TCP connection (`NYARLY1`).
+        if cfg.transport == RelayTransport::Udp {
+            set_node_status(&shared, &server_key, "offline", None, "UDP 无法连接中继节点（当前设为仅 UDP）");
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            continue;
+        }
+
+        // Branch B: Forced TCP (`RelayTransport::Tcp`) or UDP blocked -> persistent TCP connection (`NYARLY1`).
+        let tcp_online_label = if cfg.transport == RelayTransport::Tcp {
+            "TCP 在线"
+        } else {
+            "TCP 在线（UDP 受限）"
+        };
         match RelayTcpConn::connect(relay_addr, mux.clone()).await {
             Ok(mut tcp_conn) => {
                 let lan_addrs = local_lan_addrs(cfg.listen_port);
@@ -811,7 +982,7 @@ async fn run_single_relay_worker(
                     continue;
                 }
                 let rtt = t0.elapsed().as_millis().max(1) as u32;
-                set_node_status(&shared, &server_key, "online", Some(rtt), "TCP 在线（UDP 受限）");
+                set_node_status(&shared, &server_key, "online", Some(rtt), tcp_online_label);
 
                 let mut hb_tick = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
                 hb_tick.tick().await;
@@ -856,23 +1027,23 @@ async fn run_single_relay_worker(
                                             &server_key,
                                             "online",
                                             Some(t.elapsed().as_millis().max(1) as u32),
-                                            "TCP 在线（UDP 受限）",
+                                            tcp_online_label,
                                         );
                                     }
                                 }
                                 SignalMsg::RelayIncoming { session_id: sid, relay_cap_kbps, .. } => {
-                                    mux.register_tcp_relay_session(
-                                        sid,
-                                        tcp_conn.tx.clone(),
-                                        tcp_conn.queued.clone(),
-                                        server_key.clone(),
-                                        (relay_cap_kbps > 0).then_some(relay_cap_kbps),
-                                    );
-                                    let bind_pkt = encode_signal_msg(
-                                        &token,
-                                        &SignalMsg::RelayBind { session_id: sid, is_host: true },
-                                    );
-                                    let _ = tcp_conn.send_control(bind_pkt);
+                                    if shared.lock().unwrap().mark_relay_session(sid) {
+                                        spawn_dedicated_tcp_relay_session(
+                                            mux.clone(),
+                                            relay_addr,
+                                            server_key.clone(),
+                                            token.clone(),
+                                            sid,
+                                            relay_cap_kbps,
+                                            false,
+                                            Some((tcp_conn.tx.clone(), tcp_conn.queued.clone())),
+                                        );
+                                    }
                                 }
                                 _ => {}
                             }

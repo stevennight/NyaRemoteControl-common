@@ -372,6 +372,14 @@ impl MuxUdpSocket {
         wire
     }
 
+    /// Remove a closed relay session's virtual peer mapping so long-running hosts never accumulate stale entries.
+    pub fn remove_relay_session(&self, session_id: u64) {
+        let mut guard = self.table.lock().unwrap();
+        if guard.by_session.remove(&session_id).is_some() {
+            guard.by_virtual.retain(|_, &mut sid| sid != session_id);
+        }
+    }
+
     /// Feed an inbound QUIC payload stripped from a TCP `0x1A` relay frame into `quinn`.
     pub fn feed_tcp_relay_packet(&self, session_id: u64, quic_payload: Vec<u8>) {
         let vaddr = {
@@ -557,8 +565,8 @@ impl AsyncUdpSocket for MuxUdpSocket {
         {
             let mut rx = self.tcp_inbound_rx.lock().unwrap();
             while n < cap {
-                match rx.try_recv() {
-                    Ok((vaddr, pkt)) => {
+                match rx.poll_recv(cx) {
+                    Poll::Ready(Some((vaddr, pkt))) => {
                         let len = pkt.len().min(bufs[n].len());
                         bufs[n][..len].copy_from_slice(&pkt[..len]);
                         meta[n] = RecvMeta {
@@ -570,7 +578,7 @@ impl AsyncUdpSocket for MuxUdpSocket {
                         };
                         n += 1;
                     }
-                    Err(_) => break,
+                    Poll::Ready(None) | Poll::Pending => break,
                 }
             }
         }

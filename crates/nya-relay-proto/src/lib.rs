@@ -151,6 +151,38 @@ impl RouteMode {
     }
 }
 
+/// Host-side transport preference when registering and relaying through `nya-relay`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RelayTransport {
+    /// Register via UDP (preserving P2P hole-punching), fall back to TCP if UDP is blocked,
+    /// and dynamically open a TCP relay channel per session whenever a client requests TCP.
+    #[default]
+    Auto,
+    /// Only connect to relay nodes over UDP.
+    Udp,
+    /// Force persistent TCP connection (`NYARLY1`) to relay nodes (bypasses UDP QoS/throttling).
+    Tcp,
+}
+
+impl RelayTransport {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "udp" => Self::Udp,
+            "tcp" => Self::Tcp,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Udp => "udp",
+            Self::Tcp => "tcp",
+        }
+    }
+}
+
 /// Observed NAT mapping behavior hint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[repr(u8)]
@@ -288,6 +320,8 @@ pub enum SignalMsg {
         req_id: u64,
         target_fp: [u8; 32],
         client_fp: [u8; 32],
+        #[serde(default)]
+        prefer_tcp: bool,
     },
     /// Relay -> Client relay allocation response.
     RelayReady {
@@ -302,6 +336,8 @@ pub enum SignalMsg {
         session_id: u64,
         client_fp: [u8; 32],
         relay_cap_kbps: u32,
+        #[serde(default)]
+        prefer_tcp: bool,
     },
     /// Client or Host -> Relay: bind this UDP `SocketAddr` (or TCP stream) as leg of `session_id`.
     RelayBind {
@@ -1034,5 +1070,33 @@ mod tests {
         assert!(bob.decrypt_card(&fp1, &payload.ciphertext).is_err());
         // Swapping ciphertext onto another fingerprint fails AAD authentication.
         assert!(alice.decrypt_card(&fp2, &payload.ciphertext).is_err());
+    }
+
+    #[test]
+    fn relay_allocate_and_incoming_prefer_tcp_backwards_compatible() {
+        // Legacy JSON payloads without `prefer_tcp` must deserialize with `prefer_tcp == false`.
+        let legacy_alloc = r#"{"RelayAllocate":{"req_id":1,"target_fp":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"client_fp":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]}}"#;
+        let parsed: SignalMsg = serde_json::from_str(legacy_alloc).unwrap();
+        assert_eq!(
+            parsed,
+            SignalMsg::RelayAllocate {
+                req_id: 1,
+                target_fp: [0; 32],
+                client_fp: [1; 32],
+                prefer_tcp: false,
+            }
+        );
+
+        let legacy_inc = r#"{"RelayIncoming":{"session_id":7,"client_fp":[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2],"relay_cap_kbps":0}}"#;
+        let parsed_inc: SignalMsg = serde_json::from_str(legacy_inc).unwrap();
+        assert_eq!(
+            parsed_inc,
+            SignalMsg::RelayIncoming {
+                session_id: 7,
+                client_fp: [2; 32],
+                relay_cap_kbps: 0,
+                prefer_tcp: false,
+            }
+        );
     }
 }

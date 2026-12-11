@@ -241,7 +241,184 @@ async fn resolve_usable_relays(relays: &[RelayNodeConfig]) -> Vec<ResolvedRelay>
     out
 }
 
-/// Allocate a blind relay channel (`0x1A` UDP preferred, `NYARLY1` TCP fallback) on `relay`
+async fn try_udp_relay_once(
+    mux: &Arc<MuxUdpSocket>,
+    ep: &Endpoint,
+    relay: &ResolvedRelay,
+    target_fp: Fingerprint,
+    id: &Identity,
+    token: &str,
+    req_id: u64,
+    client_fp: [u8; 32],
+) -> std::result::Result<OpenedSession, (bool, anyhow::Error)> {
+    mux.allow_relay_peer(relay.addr, relay.server_label.clone(), None);
+    let mut rx = mux.subscribe_signals();
+    let alloc_pkt = encode_signal_msg(
+        token,
+        &SignalMsg::RelayAllocate {
+            req_id,
+            target_fp: target_fp.0,
+            client_fp,
+            prefer_tcp: false,
+        },
+    );
+    mux.send_signal(&alloc_pkt, relay.addr)
+        .await
+        .map_err(|e| (false, anyhow!("中继 {} UDP 发送失败：{e}", relay.server_label)))?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
+    let mut ready_session = None;
+    while let Ok(Ok((peer, raw))) = tokio::time::timeout_at(deadline, rx.recv()).await {
+        if peer != relay.addr {
+            continue;
+        }
+        if let Ok(WireFrame::AuthRaw {
+            unix_sec,
+            nonce,
+            mac,
+            body,
+        }) = parse_wire_frame(&raw)
+        {
+            if let Ok((
+                _,
+                SignalMsg::RelayReady {
+                    req_id: r,
+                    ok,
+                    session_id,
+                    relay_cap_kbps,
+                    message,
+                },
+            )) = verify_and_decode_auth([token], unix_now_secs(), unix_sec, &nonce, &mac, body)
+            {
+                if r == req_id {
+                    if !ok {
+                        return Err((true, anyhow!("中继 {}：{}", relay.server_label, message)));
+                    }
+                    ready_session = Some((session_id, relay_cap_kbps));
+                    break;
+                }
+            }
+        }
+    }
+
+    let Some((sid, cap_kbps)) = ready_session else {
+        return Err((false, anyhow!("中继 {} UDP 无响应", relay.server_label)));
+    };
+    let cap_opt = (cap_kbps > 0).then_some(cap_kbps);
+    let vaddr = mux.register_udp_relay_session(
+        sid,
+        relay.addr,
+        relay.server_label.clone(),
+        cap_opt,
+    );
+    let conn = tokio::time::timeout(
+        Duration::from_secs(7),
+        quic_connect(ep, vaddr, id, Some(target_fp)),
+    )
+    .await
+    .map_err(|_| (false, anyhow!("通过中继 {} (UDP) 握手超时", relay.server_label)))?
+    .map_err(|e| (false, e))?;
+
+    Ok(OpenedSession {
+        endpoint: ep.clone(),
+        conn,
+        path: PathKind::RelayedUdp {
+            relay: relay.server_label.clone(),
+            max_kbps: cap_opt,
+        },
+        direct_addr: None,
+        keepalive: None,
+        p2p_fallback_notice: None,
+    })
+}
+
+async fn try_tcp_relay_once(
+    mux: &Arc<MuxUdpSocket>,
+    ep: &Endpoint,
+    relay: &ResolvedRelay,
+    target_fp: Fingerprint,
+    id: &Identity,
+    token: &str,
+    req_id: u64,
+    client_fp: [u8; 32],
+) -> std::result::Result<OpenedSession, (bool, anyhow::Error)> {
+    let mut tcp_conn = RelayTcpConn::connect(relay.addr, mux.clone())
+        .await
+        .map_err(|e| (false, e))?;
+    let alloc_pkt = encode_signal_msg(
+        token,
+        &SignalMsg::RelayAllocate {
+            req_id,
+            target_fp: target_fp.0,
+            client_fp,
+            prefer_tcp: true,
+        },
+    );
+    if !tcp_conn.send_control(alloc_pkt) {
+        return Err((false, anyhow!("中继 {} TCP 发送失败", relay.server_label)));
+    }
+    let raw = tokio::time::timeout(Duration::from_secs(3), tcp_conn.sig_rx.recv())
+        .await
+        .map_err(|_| (false, anyhow!("中继 {} TCP 响应超时", relay.server_label)))?
+        .ok_or_else(|| (false, anyhow!("中继 {} TCP 连接已关闭", relay.server_label)))?;
+
+    let WireFrame::AuthRaw {
+        unix_sec,
+        nonce,
+        mac,
+        body,
+    } = parse_wire_frame(&raw).map_err(|e| (false, e.into()))?
+    else {
+        return Err((false, anyhow!("中继响应格式错误")));
+    };
+    let (
+        _,
+        SignalMsg::RelayReady {
+            ok,
+            session_id,
+            relay_cap_kbps,
+            message,
+            ..
+        },
+    ) = verify_and_decode_auth([token], unix_now_secs(), unix_sec, &nonce, &mac, body)
+        .map_err(|e| (true, e.into()))?
+    else {
+        return Err((false, anyhow!("中继未返回 RelayReady")));
+    };
+    if !ok {
+        return Err((true, anyhow!("中继 {}：{}", relay.server_label, message)));
+    }
+    let cap_opt = (relay_cap_kbps > 0).then_some(relay_cap_kbps);
+    let vaddr = mux.register_tcp_relay_session(
+        session_id,
+        tcp_conn.tx.clone(),
+        tcp_conn.queued.clone(),
+        relay.server_label.clone(),
+        cap_opt,
+    );
+    let keepalive: Arc<dyn Send + Sync> = Arc::new(tcp_conn);
+    let conn = tokio::time::timeout(
+        Duration::from_secs(7),
+        quic_connect(ep, vaddr, id, Some(target_fp)),
+    )
+    .await
+    .map_err(|_| (false, anyhow!("通过中继 {} (TCP) 握手超时", relay.server_label)))?
+    .map_err(|e| (false, e))?;
+
+    Ok(OpenedSession {
+        endpoint: ep.clone(),
+        conn,
+        path: PathKind::RelayedTcp {
+            relay: relay.server_label.clone(),
+            max_kbps: cap_opt,
+        },
+        direct_addr: None,
+        keepalive: Some(keepalive),
+        p2p_fallback_notice: None,
+    })
+}
+
+/// Allocate a blind relay channel (`0x1A` UDP or `NYARLY1` TCP depending on `transport`) on `relay`
 /// and complete the QUIC handshake.
 async fn try_relay_via_node(
     mux: Arc<MuxUdpSocket>,
@@ -255,162 +432,57 @@ async fn try_relay_via_node(
     let req_id = rand::thread_rng().next_u64().max(1);
     let client_fp = id.fingerprint().0;
 
-    // 1. Try UDP relay unless caller forced TCP.
-    if !matches!(transport, TransportPref::Tcp) {
-        mux.allow_relay_peer(relay.addr, relay.server_label.clone(), None);
-        let mut rx = mux.subscribe_signals();
-        let alloc_pkt = encode_signal_msg(
-            &token,
-            &SignalMsg::RelayAllocate {
-                req_id,
-                target_fp: target_fp.0,
-                client_fp,
-            },
-        );
-        if mux.send_signal(&alloc_pkt, relay.addr).await.is_ok() {
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
-            let mut ready_session = None;
-            while let Ok(Ok((peer, raw))) = tokio::time::timeout_at(deadline, rx.recv()).await {
-                if peer != relay.addr {
-                    continue;
-                }
-                if let Ok(WireFrame::AuthRaw {
-                    unix_sec,
-                    nonce,
-                    mac,
-                    body,
-                }) = parse_wire_frame(&raw)
-                {
-                    if let Ok((
-                        _,
-                        SignalMsg::RelayReady {
-                            req_id: r,
-                            ok,
-                            session_id,
-                            relay_cap_kbps,
-                            message,
-                        },
-                    )) = verify_and_decode_auth(
-                        [token.as_str()],
-                        unix_now_secs(),
-                        unix_sec,
-                        &nonce,
-                        &mac,
-                        body,
-                    ) {
-                        if r == req_id {
-                            if !ok {
-                                bail!("中继 {}：{}", relay.server_label, message);
-                            }
-                            ready_session = Some((session_id, relay_cap_kbps));
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if let Some((sid, cap_kbps)) = ready_session {
-                let cap_opt = (cap_kbps > 0).then_some(cap_kbps);
-                let vaddr = mux.register_udp_relay_session(
-                    sid,
-                    relay.addr,
-                    relay.server_label.clone(),
-                    cap_opt,
-                );
-                let conn = tokio::time::timeout(
-                    Duration::from_secs(7),
-                    quic_connect(&ep, vaddr, &id, Some(target_fp)),
-                )
-                .await
-                .map_err(|_| anyhow!("通过中继 {} (UDP) 握手超时", relay.server_label))??;
-                return Ok(OpenedSession {
-                    endpoint: ep,
-                    conn,
-                    path: PathKind::RelayedUdp {
-                        relay: relay.server_label,
-                        max_kbps: cap_opt,
-                    },
-                    direct_addr: None,
-                    keepalive: None,
-                    p2p_fallback_notice: None,
-                });
-            }
-        }
-        if matches!(transport, TransportPref::Udp) {
-            bail!("中继 {} UDP 无响应", relay.server_label);
-        }
-    }
-
-    // 2. TCP relay fallback (`NYARLY1` framing fed into `MuxUdpSocket`).
-    let mut tcp_conn = RelayTcpConn::connect(relay.addr, mux.clone()).await?;
-    let alloc_pkt = encode_signal_msg(
-        &token,
-        &SignalMsg::RelayAllocate {
-            req_id,
-            target_fp: target_fp.0,
-            client_fp,
-        },
-    );
-    if !tcp_conn.send_control(alloc_pkt) {
-        bail!("中继 {} TCP 发送失败", relay.server_label);
-    }
-    let raw = tokio::time::timeout(Duration::from_secs(3), tcp_conn.sig_rx.recv())
+    match transport {
+        TransportPref::Udp => try_udp_relay_once(
+            &mux, &ep, &relay, target_fp, &id, &token, req_id, client_fp,
+        )
         .await
-        .map_err(|_| anyhow!("中继 {} TCP 响应超时", relay.server_label))?
-        .ok_or_else(|| anyhow!("中继 {} TCP 连接已关闭", relay.server_label))?;
+        .map_err(|(_, e)| e),
 
-    let WireFrame::AuthRaw {
-        unix_sec,
-        nonce,
-        mac,
-        body,
-    } = parse_wire_frame(&raw)?
-    else {
-        bail!("中继响应格式错误");
-    };
-    let (
-        _,
-        SignalMsg::RelayReady {
-            ok,
-            session_id,
-            relay_cap_kbps,
-            message,
-            ..
-        },
-    ) = verify_and_decode_auth([token.as_str()], unix_now_secs(), unix_sec, &nonce, &mac, body)?
-    else {
-        bail!("中继未返回 RelayReady");
-    };
-    if !ok {
-        bail!("中继 {}：{}", relay.server_label, message);
+        TransportPref::Tcp => try_tcp_relay_once(
+            &mux, &ep, &relay, target_fp, &id, &token, req_id, client_fp,
+        )
+        .await
+        .map_err(|(_, e)| e),
+
+        TransportPref::Auto { prefer_tcp: false } => {
+            match try_udp_relay_once(
+                &mux, &ep, &relay, target_fp, &id, &token, req_id, client_fp,
+            )
+            .await
+            {
+                Ok(s) => Ok(s),
+                Err((true, fatal)) => Err(fatal),
+                Err((false, _)) => {
+                    let req2 = rand::thread_rng().next_u64().max(1);
+                    try_tcp_relay_once(
+                        &mux, &ep, &relay, target_fp, &id, &token, req2, client_fp,
+                    )
+                    .await
+                    .map_err(|(_, e)| e)
+                }
+            }
+        }
+
+        TransportPref::Auto { prefer_tcp: true } => {
+            match try_tcp_relay_once(
+                &mux, &ep, &relay, target_fp, &id, &token, req_id, client_fp,
+            )
+            .await
+            {
+                Ok(s) => Ok(s),
+                Err((true, fatal)) => Err(fatal),
+                Err((false, _)) => {
+                    let req2 = rand::thread_rng().next_u64().max(1);
+                    try_udp_relay_once(
+                        &mux, &ep, &relay, target_fp, &id, &token, req2, client_fp,
+                    )
+                    .await
+                    .map_err(|(_, e)| e)
+                }
+            }
+        }
     }
-    let cap_opt = (relay_cap_kbps > 0).then_some(relay_cap_kbps);
-    let vaddr = mux.register_tcp_relay_session(
-        session_id,
-        tcp_conn.tx.clone(),
-        tcp_conn.queued.clone(),
-        relay.server_label.clone(),
-        cap_opt,
-    );
-    let keepalive: Arc<dyn Send + Sync> = Arc::new(tcp_conn);
-    let conn = tokio::time::timeout(
-        Duration::from_secs(7),
-        quic_connect(&ep, vaddr, &id, Some(target_fp)),
-    )
-    .await
-    .map_err(|_| anyhow!("通过中继 {} (TCP) 握手超时", relay.server_label))??;
-
-    Ok(OpenedSession {
-        endpoint: ep,
-        conn,
-        path: PathKind::RelayedTcp {
-            relay: relay.server_label,
-            max_kbps: cap_opt,
-        },
-        direct_addr: None,
-        keepalive: Some(keepalive),
-        p2p_fallback_notice: None,
-    })
 }
 
 /// Multi-path smart connector with deterministic tiered priority and user-selectable `RouteMode`.
@@ -650,7 +722,7 @@ pub async fn connect_smart(plan: ConnectPlan, id: &Identity) -> Result<OpenedSes
 
     let mut sig_rx = mux.subscribe_signals();
     let punch_t0 = Instant::now();
-    if !matches!(plan.transport, TransportPref::Tcp) {
+    if !prefer_direct_tcp {
         for r in &relays {
             mux.allow_relay_peer(r.addr, r.server_label.clone(), None);
             let pkt = encode_signal_msg(
@@ -667,11 +739,12 @@ pub async fn connect_smart(plan: ConnectPlan, id: &Identity) -> Result<OpenedSes
         }
     }
 
-    let mut relay_started = matches!(plan.transport, TransportPref::Tcp);
-    let mut tier3_at = tokio::time::Instant::now() + RELAY_FALLBACK_DELAY;
-    if relay_started {
-        tier3_at = tokio::time::Instant::now();
-    }
+    let mut relay_started = false;
+    let mut tier3_at = if prefer_direct_tcp {
+        tokio::time::Instant::now()
+    } else {
+        tokio::time::Instant::now() + RELAY_FALLBACK_DELAY
+    };
 
     let mut probe_tasks = Vec::new();
 
@@ -714,7 +787,7 @@ pub async fn connect_smart(plan: ConnectPlan, id: &Identity) -> Result<OpenedSes
                 }
             }
 
-            Ok((peer, raw)) = sig_rx.recv(), if !matches!(plan.transport, TransportPref::Tcp) => {
+            Ok((peer, raw)) = sig_rx.recv(), if !prefer_direct_tcp => {
                 let Some(r_node) = relays.iter().find(|r| r.addr == peer).cloned() else {
                     continue;
                 };
@@ -808,8 +881,11 @@ pub async fn connect_smart(plan: ConnectPlan, id: &Identity) -> Result<OpenedSes
                     if is_tcp {
                         tasks.spawn(async move { try_direct_tcp(addr, id_c, Some(target_fp)).await });
                     } else {
+                        // When `prefer_tcp` is active (`is_tcp == false`), give TCP relay a full head-start
+                        // before trying UDP direct backup.
                         let (m, e) = (mux.clone(), ep.clone());
                         tasks.spawn(async move {
+                            tokio::time::sleep(DIRECT_TCP_HEAD_START).await;
                             try_direct_udp(m, e, addr, id_c, Some(target_fp), PathKind::DirectUdp).await
                         });
                     }
@@ -852,7 +928,7 @@ pub async fn connect_smart(plan: ConnectPlan, id: &Identity) -> Result<OpenedSes
     }
     tasks.abort_all();
     result.map(|mut win| {
-        if win.path.is_relayed() && !matches!(plan.transport, TransportPref::Tcp) {
+        if win.path.is_relayed() && !prefer_direct_tcp && plan.route_mode != RouteMode::Relay {
             win.p2p_fallback_notice = Some(format!(
                 "P2P 打洞未通，已自动退回{}",
                 win.path.short_label()

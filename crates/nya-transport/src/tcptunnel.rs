@@ -27,7 +27,7 @@ use std::time::Duration;
 use anyhow::{anyhow, Context as _, Result};
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, Endpoint, EndpointConfig, UdpPoller};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
@@ -36,8 +36,9 @@ use crate::identity::Identity;
 /// What a QUIC-over-TCP connection starts with (the file channel starts
 /// with a TLS record, 0x16).
 pub const PREAMBLE: &[u8; 8] = b"NYAQUIC1";
-/// Bytes waiting for one TCP connection beyond which packets are dropped.
-pub const QUEUE_LIMIT: usize = 256 * 1024;
+/// Bytes waiting for one TCP connection beyond which packets are dropped
+/// (absorbs 2K/4K IDR keyframe bursts without tail-drop while preventing TCP bufferbloat).
+pub const QUEUE_LIMIT: usize = 512 * 1024;
 
 struct Peer {
     tx: mpsc::UnboundedSender<Vec<u8>>,
@@ -80,7 +81,8 @@ impl TunnelSocket {
     /// Carry QUIC packets for peer `addr` on `tcp` (after the preamble).
     pub fn add(self: &Arc<Self>, tcp: TcpStream, addr: SocketAddr) {
         let _ = tcp.set_nodelay(true);
-        let (mut r, w) = tcp.into_split();
+        let (r_raw, w) = tcp.into_split();
+        let mut r = BufReader::with_capacity(64 * 1024, r_raw);
         let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let queued = Arc::new(AtomicUsize::new(0));
         self.peers.lock().unwrap().insert(addr, Peer { tx, queued: queued.clone() });

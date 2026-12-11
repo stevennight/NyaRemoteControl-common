@@ -81,6 +81,30 @@
         <input class="input sm addr" type="password" value={c.discovery_key ?? ''} oninput={(e) => (c.discovery_key = (e.currentTarget as HTMLInputElement).value)} placeholder="设备簿口令（可选）" spellcheck="false" />
       </div>
     {/if}
+    <div class="field">
+      <div class="text">
+        <b>中继传输协议</b>
+        <span>
+          {#if (c.relay_transport ?? 'auto') === 'tcp'}
+            仅 TCP：本机固定用 TCP 连接中继（放弃 UDP 打洞，彻底绕开公司/运营商对 UDP 的限速或丢包，即使旧版中继也确保双端全 TCP）
+          {:else if (c.relay_transport ?? 'auto') === 'udp'}
+            仅 UDP：只用 UDP 连接中继，不建立 TCP 中继通道
+          {:else}
+            自动：平时用 UDP 在线保留 P2P 打洞能力；当客户端走 TCP 中继或本机 UDP 不通时，自动为会话切换 TCP 中继通道
+          {/if}
+        </span>
+      </div>
+      <select
+        class="input"
+        value={c.relay_transport ?? 'auto'}
+        onchange={(e) => (c.relay_transport = (e.currentTarget as HTMLSelectElement).value)}
+        aria-label="中继传输协议"
+      >
+        <option value="auto">自动</option>
+        <option value="udp">仅 UDP</option>
+        <option value="tcp">仅 TCP</option>
+      </select>
+    </div>
   </div>
 
   <div class="card group">

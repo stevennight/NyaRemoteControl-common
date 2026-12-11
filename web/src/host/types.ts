@@ -25,6 +25,8 @@ export type Config = {
   relays?: RelayEntry[];
   /** Custom zero-knowledge discovery passphrase when sync_client_relays is false. */
   discovery_key?: string;
+  /** Host-to-relay transport mode: 'auto' | 'udp' | 'tcp'. */
+  relay_transport?: string;
 };
 
 /** The pairing link (administrators only): QR code for phones, link for computers. */

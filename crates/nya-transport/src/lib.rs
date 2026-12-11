@@ -26,5 +26,5 @@ pub mod videodgram;
 
 pub use identity::{Fingerprint, Identity};
 pub use mux::{MuxUdpSocket, PathKind};
-pub use nya_relay_proto::{RelayNodeConfig, RelayNodeStatus, RouteMode};
+pub use nya_relay_proto::{RelayNodeConfig, RelayNodeStatus, RelayTransport, RouteMode};
 pub use quinn;
