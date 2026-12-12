@@ -165,7 +165,9 @@
   <UpdateCard
     info={cs.update}
     current={cs.version}
-    note="下载后会请求一次管理员权限，然后程序关闭、安装并自动重新打开；正在进行的远程连接会断开，开启了远程控制时服务会重启约 1 分钟。"
+    note={cs.platform === 'macos'
+      ? '下载校验后自动在后台静默挂载 DMG 替换应用并重新打开（无需手动拖拽）；正在进行的远程连接会断开，已开启本机远程控制时后台服务会自动重启。'
+      : '下载后会请求一次管理员权限，然后程序关闭、安装并自动重新打开；正在进行的远程连接会断开，开启了远程控制时服务会重启约 1 分钟。'}
     oncheck={() => call('update_check').catch((e) => toast(errorText(e), 'error'))}
     oninstall={() => call('update_apply').catch((e) => toast(errorText(e), 'error'))}
   />
