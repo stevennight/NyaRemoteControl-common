@@ -11,13 +11,13 @@
 //!   `relay_cap_kbps` ceiling for `abr.rs`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nya_relay_proto::{
-    decode_relay_data, encode_direct_frame, encode_signal_msg, encode_signal_msg_with,
+    decode_relay_data, encode_direct_frame, encode_signal_msg, encode_signal_msg_with, is_lan_ip,
     is_relay_data_packet, is_signal_packet, parse_wire_frame, random_nonce, sign_registration,
     unix_now_secs, verify_and_decode_auth, DirectFrame, DiscoveryCard, DiscoveryCrypto, NatHint,
     RelayNodeConfig, RelayNodeStatus, RelayTransport, SignalMsg, WireFrame, DEFAULT_RELAY_PORT,
@@ -27,7 +27,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 
-use crate::endpoint::resolve;
+use crate::endpoint::resolve_prefer_ipv4;
 use crate::identity::Identity;
 use crate::mux::{canonical_addr, MuxUdpSocket};
 
@@ -158,6 +158,72 @@ impl RelayTcpConn {
 /// loopback, and link-local.
 pub fn is_physical_lan_ipv4(v4: Ipv4Addr) -> bool {
     v4.is_private() && !v4.is_loopback() && !v4.is_link_local() && !v4.is_unspecified()
+}
+
+/// True if `v6` is a public routable Global Unicast IPv6 address (`2000::/3`), excluding
+/// loopback, link-local, ULA (`fc00::/7`), IPv4-mapped, Teredo (`2001::/32`), 6to4 (`2002::/16`),
+/// benchmarking (`2001:2::/48`), and documentation ranges (`2001:db8::/32`, `3fff::/20`).
+pub fn is_global_unicast_ipv6(v6: Ipv6Addr) -> bool {
+    if v6.is_loopback()
+        || v6.is_unspecified()
+        || v6.is_multicast()
+        || v6.to_ipv4_mapped().is_some()
+    {
+        return false;
+    }
+    let s = v6.segments();
+    if (s[0] & 0xe000) != 0x2000 {
+        return false;
+    }
+    if s[0] == 0x2001 && (s[1] == 0x0000 || s[1] == 0x0db8 || (s[1] == 0x0002 && s[2] == 0)) {
+        return false;
+    }
+    if s[0] == 0x2002 {
+        return false;
+    }
+    if s[0] == 0x3fff && (s[1] & 0xf000) == 0 {
+        return false;
+    }
+    true
+}
+
+/// Extract a genuine public routable IPv4 address (excluding RFC 1918, loopback, link-local,
+/// CGNAT `100.64/10`, and RFC 2544 `198.18/15`), used for reliable multi-relay NAT symmetry comparison.
+pub fn public_unicast_ipv4(ip: IpAddr) -> Option<Ipv4Addr> {
+    let v4 = match ip {
+        IpAddr::V4(v4) => v4,
+        IpAddr::V6(v6) => v6.to_ipv4_mapped()?,
+    };
+    if is_lan_ip(IpAddr::V4(v4))
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+    {
+        return None;
+    }
+    let o = v4.octets();
+    // Exclude RFC 6598 CGNAT / Tailscale (100.64.0.0/10) and RFC 2544 / Fake-IP (198.18.0.0/15).
+    if (o[0] == 100 && (o[1] & 0xc0) == 64) || (o[0] == 198 && (o[1] & 0xfe) == 18) {
+        return None;
+    }
+    Some(v4)
+}
+
+/// Generate small sequential neighbor ports (`+1..=+4`, `-1`) around a public IPv4 `SocketAddr`
+/// to punch sequential-port-allocating Symmetric NATs when paired with a Cone NAT peer.
+pub fn sequential_neighbor_addrs(base: SocketAddr) -> Vec<SocketAddr> {
+    let Some(v4) = public_unicast_ipv4(base.ip()) else {
+        return Vec::new();
+    };
+    let base_port = base.port();
+    let mut out = Vec::with_capacity(5);
+    for delta in [1i32, 2, 3, 4, -1] {
+        let p = base_port as i32 + delta;
+        if (1025..=65535).contains(&p) {
+            out.push(SocketAddr::new(IpAddr::V4(v4), p as u16));
+        }
+    }
+    out
 }
 
 /// True if `a` and `b` belong to the same local LAN neighborhood (safe to probe for same-Wi-Fi/LAN
@@ -294,16 +360,158 @@ pub fn local_lan_addrs(port: u16) -> Vec<SocketAddr> {
     out
 }
 
+/// Enumerate local Global Public Unicast IPv6 (`2000::/3`) addresses on `port` (excluding VPN/TUN interfaces).
+pub fn local_global_ipv6_addrs(mux_local: SocketAddr, port: u16) -> Vec<SocketAddr> {
+    let SocketAddr::V6(local_v6) = mux_local else {
+        return Vec::new();
+    };
+    if !local_v6.ip().is_unspecified() {
+        return if is_global_unicast_ipv6(*local_v6.ip()) {
+            vec![SocketAddr::new(IpAddr::V6(*local_v6.ip()), port)]
+        } else {
+            Vec::new()
+        };
+    }
+
+    let mut ips: Vec<(u8, Ipv6Addr)> = Vec::new();
+    #[allow(unused_mut)]
+    let mut excluded_v6: HashSet<Ipv6Addr> = HashSet::new();
+
+    #[cfg(unix)]
+    {
+        unsafe {
+            let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+            if libc::getifaddrs(&mut ifap) == 0 && !ifap.is_null() {
+                let mut cur = ifap;
+                while !cur.is_null() {
+                    let ifa = &*cur;
+                    if !ifa.ifa_addr.is_null() && (ifa.ifa_flags as i32 & libc::IFF_UP) != 0 {
+                        let fam = (*ifa.ifa_addr).sa_family as i32;
+                        if fam == libc::AF_INET6 {
+                            let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
+                            let v6 = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+                            let name = if !ifa.ifa_name.is_null() {
+                                std::ffi::CStr::from_ptr(ifa.ifa_name)
+                                    .to_string_lossy()
+                                    .to_ascii_lowercase()
+                            } else {
+                                String::new()
+                            };
+                            if is_virtual_or_tunnel_ifname(&name) {
+                                excluded_v6.insert(v6);
+                            } else if is_global_unicast_ipv6(v6) {
+                                let rank = if name.starts_with("en")
+                                    || name.starts_with("eth")
+                                    || name.starts_with("wlan")
+                                {
+                                    1
+                                } else {
+                                    2
+                                };
+                                ips.push((rank, v6));
+                            }
+                        }
+                    }
+                    cur = ifa.ifa_next;
+                }
+                libc::freeifaddrs(ifap);
+            }
+        }
+    }
+
+    // Kernel RFC 6724 outbound route check (no packet sent): automatically selects the OS's
+    // active, non-deprecated preferred global IPv6 address across Windows, macOS, Linux, and Android.
+    if let Ok(s) = std::net::UdpSocket::bind("[::]:0") {
+        if s.connect("[2606:4700:4700::1111]:80").is_ok() {
+            if let Ok(local) = s.local_addr() {
+                if let IpAddr::V6(v6) = local.ip() {
+                    if is_global_unicast_ipv6(v6) && !excluded_v6.contains(&v6) {
+                        ips.insert(0, (0, v6));
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::net::ToSocketAddrs;
+        if let Ok(host) = std::env::var("COMPUTERNAME") {
+            if let Ok(iter) = (host.as_str(), port).to_socket_addrs() {
+                for sa in iter {
+                    if let IpAddr::V6(v6) = sa.ip() {
+                        if is_global_unicast_ipv6(v6) {
+                            ips.push((1, v6));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    ips.sort_by_key(|(r, _)| *r);
+    let mut out = Vec::new();
+    for (_, v6) in ips {
+        let sa = SocketAddr::new(IpAddr::V6(v6), port);
+        if !out.contains(&sa) {
+            out.push(sa);
+            if out.len() >= 2 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Build the combined P2P candidate list (physical RFC 1918 LAN IPv4 + up to 2 Global Unicast IPv6
+/// addresses when `mux_local` is IPv6-capable), bounded to [`MAX_LAN_ADDRS`] without starving IPv6.
+pub fn local_p2p_addrs(mux_local: SocketAddr, port: u16) -> Vec<SocketAddr> {
+    if let SocketAddr::V4(v4) = mux_local {
+        if !v4.ip().is_unspecified() {
+            return if is_physical_lan_ipv4(*v4.ip()) {
+                vec![SocketAddr::new(IpAddr::V4(*v4.ip()), port)]
+            } else {
+                Vec::new()
+            };
+        }
+    }
+    let mut v6 = local_global_ipv6_addrs(mux_local, port);
+    v6.truncate(2);
+    let mut out = if mux_local.ip().is_unspecified() {
+        local_lan_addrs(port)
+    } else {
+        Vec::new()
+    };
+    out.truncate(MAX_LAN_ADDRS.saturating_sub(v6.len()));
+    for a in v6 {
+        if !out.contains(&a) {
+            out.push(a);
+        }
+    }
+    out
+}
+
 #[derive(Default)]
 struct SharedAgentState {
     statuses: HashMap<String, RelayNodeStatus>,
-    /// Observed public UDP addresses reported by each distinct relay IP (for multi-relay NAT check).
-    observed_ports: HashMap<IpAddr, u16>,
-    recent_punch_reqs: VecDeque<u64>,
+    /// Observed public IPv4 UDP ports reported by distinct public IPv4 relay servers
+    /// (excludes Docker bridge SNAT private IPs, Tailscale/CGNAT, and IPv6).
+    observed_ports: HashMap<Ipv4Addr, u16>,
+    recent_punch_reqs: VecDeque<(SocketAddr, u64)>,
+    recent_punch_targets: VecDeque<(SocketAddr, Instant)>,
     recent_relay_sessions: VecDeque<u64>,
 }
 
 impl SharedAgentState {
+    fn record_observed_addr(&mut self, relay_addr: SocketAddr, observed: SocketAddr) {
+        if let (Some(relay_v4), Some(_obs_v4)) = (
+            public_unicast_ipv4(relay_addr.ip()),
+            public_unicast_ipv4(observed.ip()),
+        ) {
+            self.observed_ports.insert(relay_v4, observed.port());
+        }
+    }
+
     fn inferred_multi_relay_nat(&self) -> Option<NatHint> {
         if self.observed_ports.len() < 2 {
             return None;
@@ -317,15 +525,40 @@ impl SharedAgentState {
         }
     }
 
-    fn mark_punch_req(&mut self, req_id: u64) -> bool {
-        if self.recent_punch_reqs.contains(&req_id) {
+    fn mark_punch_req(&mut self, relay_addr: SocketAddr, req_id: u64) -> bool {
+        let key = (canonical_addr(relay_addr), req_id);
+        if self.recent_punch_reqs.contains(&key) {
             return false;
         }
         if self.recent_punch_reqs.len() >= 128 {
             self.recent_punch_reqs.pop_front();
         }
-        self.recent_punch_reqs.push_back(req_id);
+        self.recent_punch_reqs.push_back(key);
         true
+    }
+
+    /// Deduplicate identical target `SocketAddr`s across simultaneous multi-relay `PunchNotify`
+    /// bursts within 500ms while still allowing distinct targets (e.g. non-SNAT'd second relay or IPv6).
+    fn filter_fresh_punch_targets(&mut self, targets: Vec<SocketAddr>, now: Instant) -> Vec<SocketAddr> {
+        while self
+            .recent_punch_targets
+            .front()
+            .is_some_and(|(_, t)| now.saturating_duration_since(*t) > Duration::from_millis(500))
+        {
+            self.recent_punch_targets.pop_front();
+        }
+        let mut fresh = Vec::with_capacity(targets.len());
+        for addr in targets {
+            let canon = canonical_addr(addr);
+            if !self.recent_punch_targets.iter().any(|(a, _)| *a == canon) {
+                if self.recent_punch_targets.len() >= 128 {
+                    self.recent_punch_targets.pop_front();
+                }
+                self.recent_punch_targets.push_back((canon, now));
+                fresh.push(canon);
+            }
+        }
+        fresh
     }
 
     fn mark_relay_session(&mut self, sid: u64) -> bool {
@@ -538,32 +771,69 @@ async fn probe_single_node_nat(
     NatHint::Unknown
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_host_punch_burst(
     mux: Arc<MuxUdpSocket>,
+    shared: Arc<Mutex<SharedAgentState>>,
     host_fp: [u8; 32],
     req_id: u64,
+    client_fp: [u8; 32],
+    relay_addr: SocketAddr,
     client_pub: Option<SocketAddr>,
     client_lan: Vec<SocketAddr>,
+    client_nat_hint: NatHint,
 ) {
-    let my_lan = local_lan_addrs(mux.local_socket_addr().port());
-    let mut targets = Vec::new();
+    let mux_local = mux.local_socket_addr();
+    let my_lan = local_p2p_addrs(mux_local, mux_local.port());
+    let mut raw_targets = Vec::new();
     for a in client_lan {
-        if my_lan.iter().any(|m| same_lan_neighborhood(m.ip(), a.ip())) && !targets.contains(&a) {
-            targets.push(a);
+        let canon = canonical_addr(a);
+        if !mux.can_reach(canon) {
+            continue;
+        }
+        let same_lan = my_lan.iter().any(|m| same_lan_neighborhood(m.ip(), canon.ip()));
+        let global_v6 = matches!(canon.ip(), IpAddr::V6(v6) if is_global_unicast_ipv6(v6));
+        if (same_lan || global_v6) && !raw_targets.contains(&canon) {
+            if global_v6 {
+                mux.mark_hole_punched(canon);
+            }
+            raw_targets.push(canon);
         }
     }
-    if let Some(pub_a) = client_pub {
-        mux.mark_hole_punched(pub_a);
-        if !targets.contains(&pub_a) {
-            targets.push(pub_a);
+
+    let mut pub_v4_for_spray = None;
+    if let Some(pub_raw) = client_pub {
+        let pub_a = canonical_addr(pub_raw);
+        // Skip bogus container gateway IPs (e.g. `172.17.0.1`) reported when a public `nya-relay`
+        // runs inside Docker bridge SNAT without `network_mode: host`.
+        let is_relay_snat = !is_lan_ip(relay_addr.ip()) && is_lan_ip(pub_a.ip());
+        if !is_relay_snat && mux.can_reach(pub_a) {
+            mux.mark_hole_punched(pub_a);
+            if !raw_targets.contains(&pub_a) {
+                raw_targets.push(pub_a);
+            }
+            if public_unicast_ipv4(pub_a.ip()).is_some() {
+                pub_v4_for_spray = Some(pub_a);
+            }
         }
     }
+
+    let mut targets = shared
+        .lock()
+        .unwrap()
+        .filter_fresh_punch_targets(raw_targets, Instant::now());
     if targets.is_empty() {
         return;
     }
+
+    let spray_neighbors = pub_v4_for_spray
+        .filter(|base| targets.contains(base))
+        .map(sequential_neighbor_addrs)
+        .unwrap_or_default();
+
     tokio::spawn(async move {
         let mut rx = mux.subscribe_signals();
-        for seq in 0..14u16 {
+        for seq in 0..16u16 {
             let probe = encode_direct_frame(&DirectFrame::PunchProbe {
                 req_id,
                 sender_fp: host_fp,
@@ -572,24 +842,68 @@ fn spawn_host_punch_burst(
             for &dst in &targets {
                 let _ = mux.send_signal(&probe, dst).await;
             }
+            // Lightweight sequential neighbor-port spray (+1..+4, -1) for sequential Symmetric NATs.
+            if !spray_neighbors.is_empty()
+                && (client_nat_hint == NatHint::Symmetric || seq >= 2)
+                && (1..=4).contains(&seq)
+            {
+                for &nb in &spray_neighbors {
+                    mux.mark_hole_punched(nb);
+                    let _ = mux.send_signal(&probe, nb).await;
+                }
+            }
             let gap = if seq < 4 {
                 Duration::from_millis(25)
             } else {
-                Duration::from_millis(100)
+                Duration::from_millis(90)
             };
             let wait = tokio::time::Instant::now() + gap;
             while let Ok(Ok((peer, raw))) = tokio::time::timeout_at(wait, rx.recv()).await {
-                if let Ok(WireFrame::Direct(DirectFrame::PunchAck { req_id: r, .. })) =
-                    parse_wire_frame(&raw)
-                {
-                    if r == req_id {
+                match parse_wire_frame(&raw) {
+                    Ok(WireFrame::Direct(DirectFrame::PunchAck {
+                        req_id: r,
+                        responder_fp,
+                        ..
+                    })) if r == req_id || responder_fp == client_fp => {
                         mux.mark_hole_punched(peer);
+                        // Send 2 post-ack confirmation probes directly to `peer` before exiting
+                        // so a port-translated client never stalls waiting for confirmation.
+                        for tail_seq in [100u16, 101] {
+                            let tail = encode_direct_frame(&DirectFrame::PunchProbe {
+                                req_id,
+                                sender_fp: host_fp,
+                                seq: tail_seq,
+                            });
+                            let _ = mux.send_signal(&tail, peer).await;
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
                         return;
                     }
+                    Ok(WireFrame::Direct(DirectFrame::PunchProbe {
+                        req_id: r,
+                        sender_fp,
+                        ..
+                    })) if r == req_id || sender_fp == client_fp => {
+                        mux.mark_hole_punched(peer);
+                        if mux.can_reach(peer) && !targets.contains(&peer) {
+                            targets.push(peer);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
     });
+}
+
+fn udp_online_status_msg(relay_addr: SocketAddr, observed_addr: Option<SocketAddr>) -> &'static str {
+    if !is_lan_ip(relay_addr.ip())
+        && observed_addr.is_some_and(|obs| is_lan_ip(canonical_addr(obs).ip()))
+    {
+        "UDP 在线（中继容器未开 host 网络，IPv4 打洞受限）"
+    } else {
+        "UDP 在线"
+    }
 }
 
 fn build_discovery_payload(
@@ -732,10 +1046,11 @@ async fn run_single_relay_worker(
 
     loop {
         let target_str = server_key.clone();
-        let resolved = tokio::task::spawn_blocking(move || resolve(&target_str, DEFAULT_RELAY_PORT))
-            .await
-            .ok()
-            .and_then(|r| r.ok());
+        let resolved =
+            tokio::task::spawn_blocking(move || resolve_prefer_ipv4(&target_str, DEFAULT_RELAY_PORT))
+                .await
+                .ok()
+                .and_then(|r| r.ok());
 
         let Some(relay_addr) = resolved.map(canonical_addr) else {
             set_node_status(&shared, &server_key, "offline", None, "域名解析失败");
@@ -756,7 +1071,7 @@ async fn run_single_relay_worker(
         if cfg.transport != RelayTransport::Tcp {
             mux.allow_relay_peer(relay_addr, server_key.clone(), None);
             for _ in 0..3 {
-            let lan_addrs = local_lan_addrs(cfg.listen_port);
+            let lan_addrs = local_p2p_addrs(mux.local_socket_addr(), cfg.listen_port);
             let ts = unix_now_secs();
             let nonce = random_nonce();
             let Ok(sig) = sign_registration(&identity.cert_der, &identity.key_der, ts, &nonce)
@@ -832,25 +1147,34 @@ async fn run_single_relay_worker(
         }
 
         // Branch A: UDP online loop.
-        if let Some((session_id, rtt_ms, observed_opt, cap_kbps, probe_port)) = udp_reg {
+        if let Some((session_id, rtt_ms, mut last_observed, cap_kbps, probe_port)) = udp_reg {
             mux.allow_relay_peer(
                 relay_addr,
                 server_key.clone(),
                 (cap_kbps > 0).then_some(cap_kbps),
             );
-            if let Some(obs) = observed_opt {
+            if let Some(obs) = last_observed {
                 {
                     let mut g = shared.lock().unwrap();
-                    g.observed_ports.insert(relay_addr.ip(), obs.port());
+                    g.record_observed_addr(relay_addr, obs);
                     if let Some(inferred) = g.inferred_multi_relay_nat() {
                         local_nat = inferred;
                     }
                 }
-                if local_nat == NatHint::Unknown && probe_port > 0 {
+                if local_nat == NatHint::Unknown
+                    && probe_port > 0
+                    && public_unicast_ipv4(obs.ip()).is_some()
+                {
                     local_nat = probe_single_node_nat(&mux, relay_addr, probe_port, obs).await;
                 }
             }
-            set_node_status(&shared, &server_key, "online", Some(rtt_ms), "UDP 在线");
+            set_node_status(
+                &shared,
+                &server_key,
+                "online",
+                Some(rtt_ms),
+                udp_online_status_msg(relay_addr, last_observed),
+            );
 
             let mut hb_tick = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
             hb_tick.tick().await; // consume immediate tick
@@ -870,7 +1194,7 @@ async fn run_single_relay_worker(
                         if let Some(inferred) = shared.lock().unwrap().inferred_multi_relay_nat() {
                             local_nat = inferred;
                         }
-                        let lan_addrs = local_lan_addrs(cfg.listen_port);
+                        let lan_addrs = local_p2p_addrs(mux.local_socket_addr(), cfg.listen_port);
                         let discovery = build_discovery_payload(disc.as_ref(), &host_fp, &cfg, &lan_addrs);
                         let hb = encode_signal_msg(
                             &token,
@@ -905,7 +1229,8 @@ async fn run_single_relay_worker(
                                 missed_hb = 0;
                                 let rtt = last_hb_sent.take().map(|t| t.elapsed().as_millis().max(1) as u32);
                                 if let Some(obs) = observed_addr {
-                                    shared.lock().unwrap().observed_ports.insert(relay_addr.ip(), obs.port());
+                                    last_observed = Some(obs);
+                                    shared.lock().unwrap().record_observed_addr(relay_addr, obs);
                                 }
                                 mux.allow_relay_peer(
                                     relay_addr,
@@ -913,17 +1238,33 @@ async fn run_single_relay_worker(
                                     (relay_cap_kbps > 0).then_some(relay_cap_kbps),
                                 );
                                 if let Some(r) = rtt {
-                                    set_node_status(&shared, &server_key, "online", Some(r), "UDP 在线");
+                                    set_node_status(
+                                        &shared,
+                                        &server_key,
+                                        "online",
+                                        Some(r),
+                                        udp_online_status_msg(relay_addr, last_observed),
+                                    );
                                 }
                             }
-                            SignalMsg::PunchNotify { req_id, client_pub_addr, client_lan_addrs, .. } => {
-                                if shared.lock().unwrap().mark_punch_req(req_id) {
+                            SignalMsg::PunchNotify {
+                                req_id,
+                                client_fp,
+                                client_pub_addr,
+                                client_lan_addrs,
+                                client_nat_hint,
+                            } => {
+                                if shared.lock().unwrap().mark_punch_req(relay_addr, req_id) {
                                     spawn_host_punch_burst(
                                         mux.clone(),
+                                        shared.clone(),
                                         host_fp,
                                         req_id,
+                                        client_fp,
+                                        relay_addr,
                                         client_pub_addr,
                                         client_lan_addrs,
+                                        client_nat_hint,
                                     );
                                 }
                             }
@@ -982,7 +1323,7 @@ async fn run_single_relay_worker(
         };
         match RelayTcpConn::connect(relay_addr, mux.clone()).await {
             Ok(mut tcp_conn) => {
-                let lan_addrs = local_lan_addrs(cfg.listen_port);
+                let lan_addrs = local_p2p_addrs(mux.local_socket_addr(), cfg.listen_port);
                 let ts = unix_now_secs();
                 let nonce = random_nonce();
                 let Ok(sig) = sign_registration(&identity.cert_der, &identity.key_der, ts, &nonce)
@@ -1040,7 +1381,7 @@ async fn run_single_relay_worker(
                 loop {
                     tokio::select! {
                         _ = hb_tick.tick() => {
-                            let lan_addrs = local_lan_addrs(cfg.listen_port);
+                            let lan_addrs = local_p2p_addrs(mux.local_socket_addr(), cfg.listen_port);
                             let discovery = build_discovery_payload(disc.as_ref(), &host_fp, &cfg, &lan_addrs);
                             let hb = encode_signal_msg(
                                 &token,
@@ -1139,5 +1480,30 @@ mod tests {
             "192.168.31.15".parse().unwrap(),
             "100.88.12.34".parse().unwrap()
         ));
+    }
+
+    #[test]
+    fn global_ipv6_and_public_ipv4_filters_are_strict() {
+        // Real carrier / public IPv6 (China Telecom 240e::, Unicom 2408::, Mobile 2409::, Cloudflare 2606::)
+        assert!(is_global_unicast_ipv6("240e:3b0:1234:5678::1".parse().unwrap()));
+        assert!(is_global_unicast_ipv6("2408:8207:abcd::99".parse().unwrap()));
+        assert!(is_global_unicast_ipv6("2409:8a1e:6666::2".parse().unwrap()));
+        assert!(is_global_unicast_ipv6("2606:4700:4700::1111".parse().unwrap()));
+
+        // Non-public or tunnel IPv6 must NOT be advertised for cross-network P2P
+        assert!(!is_global_unicast_ipv6("::1".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("fe80::1".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("fd00:1234::1".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("2001:db8::1".parse().unwrap())); // documentation
+        assert!(!is_global_unicast_ipv6("2001:0000:4136::1".parse().unwrap())); // Teredo
+        assert!(!is_global_unicast_ipv6("2002:c0a8:0101::1".parse().unwrap())); // 6to4
+        assert!(!is_global_unicast_ipv6("::ffff:223.5.5.5".parse().unwrap())); // v4-mapped
+
+        // Docker bridge SNAT (172.17.0.1), Tailscale (100.88.x.y), and Fake-IP (198.18.x.y)
+        // must NOT be counted as public IPv4 for NAT symmetry inference
+        assert!(public_unicast_ipv4("223.5.5.5".parse().unwrap()).is_some());
+        assert!(public_unicast_ipv4("172.17.0.1".parse().unwrap()).is_none());
+        assert!(public_unicast_ipv4("100.88.1.2".parse().unwrap()).is_none());
+        assert!(public_unicast_ipv4("198.18.0.1".parse().unwrap()).is_none());
     }
 }

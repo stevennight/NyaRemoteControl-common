@@ -3,8 +3,8 @@
 //!
 //! Shared across Windows, macOS, and Android clients.
 
-use std::collections::HashMap;
-use std::net::{Ipv6Addr, SocketAddr};
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,10 +20,13 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::endpoint::{connect as quic_connect, resolve};
+use crate::endpoint::{connect as quic_connect, resolve_all, resolve_prefer_ipv4};
 use crate::identity::{Fingerprint, Identity};
 use crate::mux::{canonical_addr, MuxUdpSocket, PathKind};
-use crate::relay_host::{local_lan_addrs, same_lan_neighborhood, RelayTcpConn};
+use crate::relay_host::{
+    is_global_unicast_ipv6, local_lan_addrs, local_p2p_addrs, public_unicast_ipv4,
+    same_lan_neighborhood, sequential_neighbor_addrs, RelayTcpConn,
+};
 use crate::tcptunnel;
 
 /// Prefix used on `HostEntry.address` for devices saved purely by `Fingerprint` (no manual IP).
@@ -122,7 +125,7 @@ async fn resolve_and_rank_targets(targets: &[String], default_port: u16) -> Vec<
     for t in targets {
         let t = t.clone();
         set.spawn(async move {
-            tokio::task::spawn_blocking(move || resolve(&t, default_port))
+            tokio::task::spawn_blocking(move || resolve_all(&t, default_port))
                 .await
                 .ok()
                 .and_then(|r| r.ok())
@@ -131,14 +134,16 @@ async fn resolve_and_rank_targets(targets: &[String], default_port: u16) -> Vec<
     let mut lan = Vec::new();
     let mut wan = Vec::new();
     while let Some(res) = set.join_next().await {
-        if let Ok(Some(sa)) = res {
-            let sa = canonical_addr(sa);
-            if is_lan_ip(sa.ip()) {
-                if !lan.contains(&sa) {
-                    lan.push(sa);
+        if let Ok(Some(list)) = res {
+            for sa in list {
+                let sa = canonical_addr(sa);
+                if is_lan_ip(sa.ip()) {
+                    if !lan.contains(&sa) {
+                        lan.push(sa);
+                    }
+                } else if !wan.contains(&sa) {
+                    wan.push(sa);
                 }
-            } else if !wan.contains(&sa) {
-                wan.push(sa);
             }
         }
     }
@@ -221,10 +226,11 @@ async fn resolve_usable_relays(relays: &[RelayNodeConfig]) -> Vec<ResolvedRelay>
         set.spawn(async move {
             let label = r.normalized_server();
             let l2 = label.clone();
-            let addr = tokio::task::spawn_blocking(move || resolve(&l2, DEFAULT_RELAY_PORT))
-                .await
-                .ok()
-                .and_then(|res| res.ok())?;
+            let addr =
+                tokio::task::spawn_blocking(move || resolve_prefer_ipv4(&l2, DEFAULT_RELAY_PORT))
+                    .await
+                    .ok()
+                    .and_then(|res| res.ok())?;
             Some(ResolvedRelay {
                 cfg: r,
                 server_label: label,
@@ -485,6 +491,87 @@ async fn try_relay_via_node(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum PunchEvent {
+    /// Received `PunchAck` to our outbound `PunchProbe`: bidirectional reachability is proven.
+    Ack(SocketAddr),
+    /// Received inbound `PunchProbe` from host (and replied with `PunchAck`).
+    Probe { peer: SocketAddr, req_id: u64 },
+}
+
+fn spawn_client_probe_burst(
+    mux: Arc<MuxUdpSocket>,
+    target: SocketAddr,
+    req_id: u64,
+    client_fp: [u8; 32],
+    spray_neighbors: Vec<SocketAddr>,
+    host_is_sym: bool,
+    rounds: u16,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        for seq in 0..rounds {
+            let pkt = encode_direct_frame(&DirectFrame::PunchProbe {
+                req_id,
+                sender_fp: client_fp,
+                seq,
+            });
+            let _ = mux.send_signal(&pkt, target).await;
+            if !spray_neighbors.is_empty()
+                && (host_is_sym || seq >= 2)
+                && (1..=4).contains(&seq)
+            {
+                for &nb in &spray_neighbors {
+                    mux.mark_hole_punched(nb);
+                    let _ = mux.send_signal(&pkt, nb).await;
+                }
+            }
+            let gap = if seq < 4 {
+                Duration::from_millis(25)
+            } else {
+                Duration::from_millis(90)
+            };
+            tokio::time::sleep(gap).await;
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_p2p_fallback_notice(
+    relay_short_label: &str,
+    saw_relay_snat: bool,
+    online_relays: &[(u128, ResolvedRelay, NatHint)],
+    has_viable_punch_path: bool,
+    has_global_v6_candidate: bool,
+    client_is_sym: bool,
+    received_any_peer_udp: bool,
+) -> String {
+    let reason = if online_relays.is_empty() {
+        "（本机当前网络 UDP 访问受限）"
+    } else if saw_relay_snat && !has_viable_punch_path {
+        "（中继节点观测到容器内网地址，请为中继开启 host 网络）"
+    } else if online_relays
+        .iter()
+        .all(|(_, _, h)| *h == NatHint::TcpOnly)
+        && !has_global_v6_candidate
+    {
+        "（被控端至中继 UDP 受限，当前仅 TCP 在线）"
+    } else if !has_global_v6_candidate
+        && client_is_sym
+        && online_relays
+            .iter()
+            .all(|(_, _, h)| matches!(h, NatHint::Symmetric | NatHint::TcpOnly))
+    {
+        "（两端均为对称型 NAT 且无公网 IPv6）"
+    } else if received_any_peer_udp {
+        "（直连 UDP 握手丢包或被防火墙拦截）"
+    } else if saw_relay_snat {
+        "（部分中继未开 host 网络，且跨网 UDP 被拦截）"
+    } else {
+        "（跨网 UDP 被运营商 NAT 或企业防火墙拦截）"
+    };
+    format!("P2P 打洞未通{reason}，已自动退回{relay_short_label}")
+}
+
 /// Multi-path smart connector with deterministic tiered priority and user-selectable `RouteMode`.
 pub async fn connect_smart(plan: ConnectPlan, id: &Identity) -> Result<OpenedSession> {
     // Bind a dual-stack `[::]:0` MuxUdpSocket (falls back to `0.0.0.0:0` on IPv4-only kernels).
@@ -593,10 +680,13 @@ pub async fn connect_smart(plan: ConnectPlan, id: &Identity) -> Result<OpenedSes
 
     if !direct_addrs.is_empty() {
         for &addr in &direct_addrs {
-            if prefer_direct_tcp {
+            if prefer_direct_tcp || !mux.can_reach(addr) {
                 let id_c = id.clone();
                 tasks.spawn(async move { try_direct_tcp(addr, id_c, inferred_fp).await });
-                if matches!(plan.transport, TransportPref::Auto { .. }) {
+                if prefer_direct_tcp
+                    && mux.can_reach(addr)
+                    && matches!(plan.transport, TransportPref::Auto { .. })
+                {
                     pending_direct_tcp.push((addr, false)); // false = delayed UDP backup
                 }
             } else {
@@ -693,20 +783,65 @@ pub async fn connect_smart(plan: ConnectPlan, id: &Identity) -> Result<OpenedSes
 
     // ---- Tier 2: Multi-Relay P2P UDP Hole Punching --------------------------
     let target_fp = inferred_fp.expect("checked relays require inferred_fp");
-    let req_id = rand::thread_rng().next_u64().max(1);
     let client_fp = id.fingerprint().0;
-    let client_lan = local_lan_addrs(mux.local_socket_addr().port());
+    let mux_local = mux.local_socket_addr();
+    let client_p2p_addrs = local_p2p_addrs(mux_local, mux_local.port());
+    let client_lan_only = local_lan_addrs(mux_local.port());
+
+    // When `preferred_relay` matches one or more configured relays, punch via those preferred
+    // relay(s) first so an unrelated broken/SNAT relay node never interferes; remaining relays
+    // are still kept for Tier 3 relay failover.
+    let punch_relays: Vec<ResolvedRelay> = if let Some(ref pref) = preferred_relay_norm {
+        let matched: Vec<_> = relays
+            .iter()
+            .filter(|r| matches_preferred(r, pref))
+            .cloned()
+            .collect();
+        if matched.is_empty() {
+            relays.clone()
+        } else {
+            matched
+        }
+    } else {
+        relays.clone()
+    };
+
+    // Assign a distinct `req_id` per relay so Host `mark_punch_req` never drops a second relay's
+    // `PunchNotify` (which may carry a non-SNAT'd public IP or distinct path).
+    let mut relay_req_ids: HashMap<SocketAddr, u64> = HashMap::with_capacity(punch_relays.len());
+    let mut valid_req_ids: HashSet<u64> = HashSet::with_capacity(punch_relays.len().max(1));
+    for r in &punch_relays {
+        let rid = loop {
+            let v = rand::thread_rng().next_u64();
+            if v != 0 && !valid_req_ids.contains(&v) {
+                break v;
+            }
+        };
+        relay_req_ids.insert(r.addr, rid);
+        valid_req_ids.insert(rid);
+    }
+    let fallback_req_id = valid_req_ids
+        .iter()
+        .copied()
+        .next()
+        .unwrap_or_else(|| rand::thread_rng().next_u64().max(1));
 
     let mut online_relays: Vec<(u128, ResolvedRelay, NatHint)> = Vec::new();
-    let mut client_observed_ports: HashMap<std::net::IpAddr, u16> = HashMap::new();
+    let mut client_observed_ports: HashMap<Ipv4Addr, u16> = HashMap::new();
     let mut spawned_addrs: Vec<SocketAddr> = direct_addrs.clone();
-    let mut punch_hits: HashMap<SocketAddr, u32> = HashMap::new();
+    let mut probed_peers: HashSet<SocketAddr> = HashSet::new();
+    let mut probe_hits: HashMap<SocketAddr, u32> = HashMap::new();
+    let mut received_any_peer_udp = false;
+    let mut saw_relay_snat = false;
+    let mut has_viable_punch_path = false;
+    let mut has_global_v6_candidate = false;
 
-    // Answer incoming `PunchProbe` from host with `PunchAck` + trigger QUIC connect on new peer!
-    let (punch_hit_tx, mut punch_hit_rx) = tokio::sync::mpsc::unbounded_channel::<SocketAddr>();
+    // Answer incoming `PunchProbe` from host with `PunchAck` + forward `PunchEvent`s to `'race` loop.
+    let (punch_hit_tx, mut punch_hit_rx) = tokio::sync::mpsc::unbounded_channel::<PunchEvent>();
     let punch_responder = {
         let mux_r = mux.clone();
         let hit_tx = punch_hit_tx.clone();
+        let req_set = valid_req_ids;
         let mut rx = mux.subscribe_signals();
         tokio::spawn(async move {
             while let Ok((peer, raw)) = rx.recv().await {
@@ -715,7 +850,7 @@ pub async fn connect_smart(plan: ConnectPlan, id: &Identity) -> Result<OpenedSes
                         req_id: r,
                         sender_fp,
                         seq,
-                    })) if r == req_id || sender_fp == target_fp.0 => {
+                    })) if req_set.contains(&r) || sender_fp == target_fp.0 => {
                         mux_r.mark_hole_punched(peer);
                         let ack = encode_direct_frame(&DirectFrame::PunchAck {
                             req_id: r,
@@ -723,15 +858,15 @@ pub async fn connect_smart(plan: ConnectPlan, id: &Identity) -> Result<OpenedSes
                             seq,
                         });
                         let _ = mux_r.send_signal(&ack, peer).await;
-                        let _ = hit_tx.send(peer);
+                        let _ = hit_tx.send(PunchEvent::Probe { peer, req_id: r });
                     }
                     Ok(WireFrame::Direct(DirectFrame::PunchAck {
                         req_id: r,
                         responder_fp,
                         ..
-                    })) if r == req_id || responder_fp == target_fp.0 => {
+                    })) if req_set.contains(&r) || responder_fp == target_fp.0 => {
                         mux_r.mark_hole_punched(peer);
-                        let _ = hit_tx.send(peer);
+                        let _ = hit_tx.send(PunchEvent::Ack(peer));
                     }
                     _ => {}
                 }
@@ -741,16 +876,18 @@ pub async fn connect_smart(plan: ConnectPlan, id: &Identity) -> Result<OpenedSes
 
     let mut sig_rx = mux.subscribe_signals();
     let punch_t0 = Instant::now();
+    let punch_start_tokio = tokio::time::Instant::now();
     if !prefer_direct_tcp {
-        for r in &relays {
+        for r in &punch_relays {
+            let rid = relay_req_ids.get(&r.addr).copied().unwrap_or(fallback_req_id);
             mux.allow_relay_peer(r.addr, r.server_label.clone(), None);
             let pkt = encode_signal_msg(
                 r.cfg.token.trim(),
                 &SignalMsg::PunchRequest {
-                    req_id,
+                    req_id: rid,
                     target_fp: target_fp.0,
                     client_fp,
-                    client_lan_addrs: client_lan.clone(),
+                    client_lan_addrs: client_p2p_addrs.clone(),
                     client_nat_hint: NatHint::Unknown,
                 },
             );
@@ -760,9 +897,9 @@ pub async fn connect_smart(plan: ConnectPlan, id: &Identity) -> Result<OpenedSes
 
     let mut relay_started = false;
     let mut tier3_at = if prefer_direct_tcp {
-        tokio::time::Instant::now()
+        punch_start_tokio
     } else {
-        tokio::time::Instant::now() + RELAY_FALLBACK_DELAY
+        punch_start_tokio + RELAY_FALLBACK_DELAY
     };
 
     let mut probe_tasks = Vec::new();
@@ -798,17 +935,41 @@ pub async fn connect_smart(plan: ConnectPlan, id: &Identity) -> Result<OpenedSes
                 }
             }
 
-            Some(hit_peer) = punch_hit_rx.recv(), if !relay_started => {
-                let canon = canonical_addr(hit_peer);
-                let hits = {
-                    let c = punch_hits.entry(canon).or_insert(0);
-                    *c += 1;
-                    *c
+            Some(ev) = punch_hit_rx.recv(), if !relay_started => {
+                received_any_peer_udp = true;
+                let (canon, ready_for_quic) = match ev {
+                    PunchEvent::Ack(peer) => {
+                        // `PunchAck` proves full round-trip (`Client -> Host -> Client`) reachability:
+                        // launch QUIC immediately without waiting for a second packet!
+                        (canonical_addr(peer), true)
+                    }
+                    PunchEvent::Probe { peer, req_id: r } => {
+                        let canon = canonical_addr(peer);
+                        // Dynamic port discovery: if Host's NAT translated its source port (`canon != host_pub_addr`),
+                        // immediately probe back towards `canon` so Client's NAT pinhole opens for `canon` and
+                        // elicits a `PunchAck` back from Host without deadlocking!
+                        if mux.can_reach(canon) && probed_peers.insert(canon) {
+                            probe_tasks.push(spawn_client_probe_burst(
+                                mux.clone(),
+                                canon,
+                                r,
+                                client_fp,
+                                Vec::new(),
+                                false,
+                                6,
+                            ));
+                        }
+                        let hits = {
+                            let c = probe_hits.entry(canon).or_insert(0);
+                            *c += 1;
+                            *c
+                        };
+                        let needed = if is_lan_ip(canon.ip()) { 1 } else { 2 };
+                        (canon, hits >= needed)
+                    }
                 };
-                // Require 2 confirmed bidirectional probe/ack packets on public WAN so a 90%-loss
-                // fluke pinhole never starts QUIC and hijacks the session over a healthy relay.
-                let needed = if is_lan_ip(canon.ip()) { 1 } else { 2 };
-                if hits >= needed && !spawned_addrs.contains(&canon) {
+
+                if ready_for_quic && mux.can_reach(canon) && !spawned_addrs.contains(&canon) {
                     spawned_addrs.push(canon);
                     let path = if is_lan_ip(canon.ip()) {
                         PathKind::DirectUdp
@@ -824,7 +985,10 @@ pub async fn connect_smart(plan: ConnectPlan, id: &Identity) -> Result<OpenedSes
             }
 
             Ok((peer, raw)) = sig_rx.recv(), if !prefer_direct_tcp && !relay_started => {
-                let Some(r_node) = relays.iter().find(|r| r.addr == peer).cloned() else {
+                let Some(r_node) = punch_relays.iter().find(|r| r.addr == peer).cloned() else {
+                    continue;
+                };
+                let Some(&expected_req_id) = relay_req_ids.get(&peer) else {
                     continue;
                 };
                 let Ok(WireFrame::AuthRaw { unix_sec, nonce, mac, body }) = parse_wire_frame(&raw) else {
@@ -841,66 +1005,126 @@ pub async fn connect_smart(plan: ConnectPlan, id: &Identity) -> Result<OpenedSes
                 })) = verify_and_decode_auth([r_node.cfg.token.trim()], unix_now_secs(), unix_sec, &nonce, &mac, body) else {
                     continue;
                 };
-                if r != req_id || !found {
+                if r != expected_req_id || !found {
                     continue;
                 }
                 let rtt = punch_t0.elapsed().as_millis();
                 if let Some(obs) = client_observed_addr {
-                    client_observed_ports.insert(peer.ip(), obs.port());
+                    let obs_c = canonical_addr(obs);
+                    if !is_lan_ip(r_node.addr.ip()) && is_lan_ip(obs_c.ip()) {
+                        saw_relay_snat = true;
+                    }
+                    if let (Some(relay_v4), Some(_obs_v4)) = (
+                        public_unicast_ipv4(peer.ip()),
+                        public_unicast_ipv4(obs_c.ip()),
+                    ) {
+                        client_observed_ports.insert(relay_v4, obs_c.port());
+                    }
                 }
-                online_relays.push((rtt, r_node, host_nat_hint));
+                if !online_relays.iter().any(|(_, existing, _)| existing.addr == r_node.addr) {
+                    online_relays.push((rtt, r_node.clone(), host_nat_hint));
+                }
 
-                // 1. Fresh physical LAN addresses reported by host: ONLY probe when on the same local
-                //    LAN neighborhood as one of `client_lan` (never dial across unrelated subnets into a slow VPN/overlay).
-                if plan.route_mode == RouteMode::Auto {
-                    for lan_a in host_lan_addrs {
-                        let canon = canonical_addr(lan_a);
-                        let same_lan = client_lan
+                // 1. Inspect `host_lan_addrs`:
+                //    * Physical RFC 1918 LAN IPv4: probe directly in `RouteMode::Auto` ONLY when on the
+                //      same local LAN neighborhood (never dial across unrelated subnets into a slow VPN).
+                //    * Global Public Unicast IPv6 (`2000::/3`): punch stateful IPv6 firewall in BOTH
+                //      `RouteMode::Auto` and `RouteMode::P2p` — bypasses carrier IPv4 Symmetric CGNAT!
+                for lan_a in host_lan_addrs {
+                    let canon = canonical_addr(lan_a);
+                    if !mux.can_reach(canon) {
+                        continue;
+                    }
+                    let same_lan = plan.route_mode == RouteMode::Auto
+                        && client_lan_only
                             .iter()
                             .any(|c| same_lan_neighborhood(c.ip(), canon.ip()));
-                        if same_lan && !spawned_addrs.contains(&canon) {
+                    let is_global_v6 =
+                        matches!(canon.ip(), IpAddr::V6(v6) if is_global_unicast_ipv6(v6));
+
+                    if same_lan {
+                        has_viable_punch_path = true;
+                        if !spawned_addrs.contains(&canon) {
                             spawned_addrs.push(canon);
                             let (m, e, id_c) = (mux.clone(), ep.clone(), id.clone());
                             udp_race_tasks.spawn(async move {
                                 try_direct_udp(m, e, canon, id_c, Some(target_fp), PathKind::DirectUdp).await
                             });
                         }
+                    } else if is_global_v6 {
+                        has_viable_punch_path = true;
+                        has_global_v6_candidate = true;
+                        mux.mark_hole_punched(canon);
+                        if probed_peers.insert(canon) {
+                            probe_tasks.push(spawn_client_probe_burst(
+                                mux.clone(),
+                                canon,
+                                expected_req_id,
+                                client_fp,
+                                Vec::new(),
+                                false,
+                                15,
+                            ));
+                        }
                     }
                 }
 
-                // 2. Send continuous `PunchProbe` bursts towards `host_pub_addr`.
-                //    QUIC handshake is ONLY launched once `punch_hit_rx` confirms actual bidirectional packets!
+                // 2. Send `PunchProbe` bursts towards `host_pub_addr` (plus sequential neighbor ports
+                //    `+1..+4, -1` for sequential-port-allocating Symmetric NATs).
+                //    Skip bogus container internal addresses (`172.17.x.1`) when `nya-relay` is behind Docker bridge SNAT.
                 if let Some(hpub) = host_pub_addr.map(canonical_addr) {
-                    mux.mark_hole_punched(hpub);
-                    let mux_b = mux.clone();
-                    probe_tasks.push(tokio::spawn(async move {
-                        for seq in 0..15u16 {
-                            let pkt = encode_direct_frame(&DirectFrame::PunchProbe {
-                                req_id,
-                                sender_fp: client_fp,
-                                seq,
-                            });
-                            let _ = mux_b.send_signal(&pkt, hpub).await;
-                            let gap = if seq < 4 {
-                                Duration::from_millis(25)
-                            } else {
-                                Duration::from_millis(100)
-                            };
-                            tokio::time::sleep(gap).await;
+                    let is_snat = !is_lan_ip(r_node.addr.ip()) && is_lan_ip(hpub.ip());
+                    if is_snat {
+                        saw_relay_snat = true;
+                    } else if host_nat_hint != NatHint::TcpOnly && mux.can_reach(hpub) {
+                        has_viable_punch_path = true;
+                        mux.mark_hole_punched(hpub);
+                        if probed_peers.insert(hpub) {
+                            let neighbors = sequential_neighbor_addrs(hpub);
+                            probe_tasks.push(spawn_client_probe_burst(
+                                mux.clone(),
+                                hpub,
+                                expected_req_id,
+                                client_fp,
+                                neighbors,
+                                host_nat_hint == NatHint::Symmetric,
+                                15,
+                            ));
                         }
-                    }));
+                    }
                 }
 
-                // 3. Fast-relay shortcut (~300ms): double-Symmetric NAT or TCP-only host cannot UDP punch.
+                // 3. Multi-relay safe fallback timer adjustment:
+                //    NEVER allow a single `TcpOnly` or SNAT'd relay to prematurely abort another
+                //    healthy relay's ongoing P2P hole-punch!
                 let client_is_sym = client_observed_ports.len() >= 2 && {
                     let mut it = client_observed_ports.values();
                     let first = *it.next().unwrap();
                     it.any(|&p| p != first)
                 };
-                if !relay_started
-                    && (host_nat_hint == NatHint::TcpOnly
-                        || (host_nat_hint == NatHint::Symmetric && client_is_sym))
-                {
+                if has_viable_punch_path {
+                    let all_queried_replied = online_relays.len() >= punch_relays.len();
+                    let all_hosts_sym_or_tcp = online_relays
+                        .iter()
+                        .all(|(_, _, h)| matches!(h, NatHint::Symmetric | NatHint::TcpOnly));
+                    if all_queried_replied
+                        && !has_global_v6_candidate
+                        && all_hosts_sym_or_tcp
+                        && client_is_sym
+                    {
+                        // Both sides are verified IPv4 Symmetric NATs with no IPv6: give 550ms for
+                        // sequential neighbor-port spray (+1..+4, -1), then switch quickly to relay.
+                        let fast = (punch_start_tokio + Duration::from_millis(550))
+                            .max(tokio::time::Instant::now() + SYMMETRIC_FAST_RELAY_DELAY);
+                        if fast < tier3_at {
+                            tier3_at = fast;
+                        }
+                    } else {
+                        tier3_at = punch_start_tokio + RELAY_FALLBACK_DELAY;
+                    }
+                } else if online_relays.len() >= punch_relays.len() {
+                    // Every queried relay replied and ZERO viable UDP/IPv6/LAN candidates exist
+                    // (e.g. host is strictly TCP-only on all relays, or all relays have Docker SNAT and no IPv6).
                     let fast = tokio::time::Instant::now() + SYMMETRIC_FAST_RELAY_DELAY;
                     if fast < tier3_at {
                         tier3_at = fast;
@@ -923,7 +1147,7 @@ pub async fn connect_smart(plan: ConnectPlan, id: &Identity) -> Result<OpenedSes
                     let id_c = id.clone();
                     if is_tcp {
                         tasks.spawn(async move { try_direct_tcp(addr, id_c, Some(target_fp)).await });
-                    } else {
+                    } else if mux.can_reach(addr) {
                         // When `prefer_tcp` is active (`is_tcp == false`), give TCP relay a full head-start
                         // before trying UDP direct backup.
                         let (m, e) = (mux.clone(), ep.clone());
@@ -971,11 +1195,22 @@ pub async fn connect_smart(plan: ConnectPlan, id: &Identity) -> Result<OpenedSes
     }
     tasks.abort_all();
     udp_race_tasks.abort_all();
+
+    let client_is_sym = client_observed_ports.len() >= 2 && {
+        let mut it = client_observed_ports.values();
+        let first = *it.next().unwrap();
+        it.any(|&p| p != first)
+    };
     result.map(|mut win| {
         if win.path.is_relayed() && !prefer_direct_tcp && plan.route_mode != RouteMode::Relay {
-            win.p2p_fallback_notice = Some(format!(
-                "P2P 打洞未通，已自动退回{}",
-                win.path.short_label()
+            win.p2p_fallback_notice = Some(format_p2p_fallback_notice(
+                &win.path.short_label(),
+                saw_relay_snat,
+                &online_relays,
+                has_viable_punch_path,
+                has_global_v6_candidate,
+                client_is_sym,
+                received_any_peer_udp,
             ));
         }
         win
@@ -1081,8 +1316,9 @@ async fn probe_one_relay(
     disc: Option<Arc<DiscoveryCrypto>>,
 ) -> (RelayNodeStatus, Vec<DiscoveredHost>) {
     let srv_lookup = srv.clone();
-    let Ok(Ok(addr)) =
-        tokio::task::spawn_blocking(move || resolve(&srv_lookup, DEFAULT_RELAY_PORT)).await
+    let Ok(Ok(raw_addr)) =
+        tokio::task::spawn_blocking(move || resolve_prefer_ipv4(&srv_lookup, DEFAULT_RELAY_PORT))
+            .await
     else {
         return (
             RelayNodeStatus {
@@ -1094,6 +1330,7 @@ async fn probe_one_relay(
             Vec::new(),
         );
     };
+    let addr = canonical_addr(raw_addr);
 
     let token = node.token.trim().to_owned();
     let bind_any: SocketAddr = if addr.is_ipv6() {
@@ -1104,6 +1341,7 @@ async fn probe_one_relay(
 
     let mut rtt_ms = None;
     let mut via_tcp = false;
+    let mut udp_observed: Option<SocketAddr> = None;
     let mut got_list = disc.is_none();
     let mut hosts = Vec::new();
 
@@ -1141,8 +1379,13 @@ async fn probe_one_relay(
                 continue;
             };
             match msg {
-                SignalMsg::Pong { nonce, .. } if nonce == ping_nonce => {
+                SignalMsg::Pong {
+                    nonce,
+                    observed_addr,
+                    ..
+                } if nonce == ping_nonce => {
                     rtt_ms = Some(t0.elapsed().as_millis().max(1) as u32);
+                    udp_observed = observed_addr;
                 }
                 SignalMsg::ListGroupReply { entries } => {
                     got_list = true;
@@ -1228,8 +1471,13 @@ async fn probe_one_relay(
     }
 
     if let Some(rtt) = rtt_ms {
+        let snat_warn = !via_tcp
+            && !is_lan_ip(addr.ip())
+            && udp_observed.is_some_and(|obs| is_lan_ip(canonical_addr(obs).ip()));
         let message = if via_tcp {
             format!("在线 (TCP) · {rtt} ms")
+        } else if snat_warn {
+            format!("在线 · {rtt} ms（中继未开 host 网络，IPv4 打洞受限）")
         } else {
             format!("在线 · {rtt} ms")
         };

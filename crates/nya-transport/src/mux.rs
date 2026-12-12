@@ -127,26 +127,46 @@ impl PathKind {
     }
 }
 
-/// Normalize IPv4-mapped IPv6 addresses (`[::ffff:a.b.c.d]:p` -> `a.b.c.d:p`) for consistent map keys.
+/// Normalize IPv4-mapped IPv6 addresses (`[::ffff:a.b.c.d]:p` -> `a.b.c.d:p`) and strip
+/// non-link-local IPv6 scope IDs for consistent map keys across dual-stack sockets.
 pub fn canonical_addr(addr: SocketAddr) -> SocketAddr {
     match addr {
         SocketAddr::V4(_) => addr,
-        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+        SocketAddr::V6(mut v6) => match v6.ip().to_ipv4_mapped() {
             Some(v4) => SocketAddr::new(IpAddr::V4(v4), v6.port()),
-            None => addr,
+            None => {
+                if (v6.ip().segments()[0] & 0xffc0) != 0xfe80 {
+                    v6.set_scope_id(0);
+                }
+                SocketAddr::V6(v6)
+            }
         },
     }
 }
 
-/// Format a target address for sending on a socket bound to `local` (converts IPv4 to
-/// `[::ffff:a.b.c.d]:port` on dual-stack IPv6 sockets so macOS/BSD/Linux `sendto` never returns `EINVAL`).
-fn wire_addr_for_socket(local: SocketAddr, target: SocketAddr) -> SocketAddr {
+/// Format a target address for sending on a socket bound to `local`:
+/// * Dual-stack IPv6 socket (`[::]:port`): maps `a.b.c.d:p` -> `[::ffff:a.b.c.d]:p` and passes IPv6 as-is.
+/// * IPv4 socket (`0.0.0.0:port`): unwraps `[::ffff:a.b.c.d]:p` -> `a.b.c.d:p` and rejects pure IPv6 cleanly.
+fn try_wire_addr_for_socket(local: SocketAddr, target: SocketAddr) -> io::Result<SocketAddr> {
+    let canon = canonical_addr(target);
     if local.is_ipv6() {
-        if let SocketAddr::V4(v4) = target {
-            return SocketAddr::new(IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port());
+        Ok(match canon {
+            SocketAddr::V4(v4) => SocketAddr::new(IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port()),
+            SocketAddr::V6(v6) => SocketAddr::V6(v6),
+        })
+    } else {
+        match canon {
+            SocketAddr::V4(v4) => Ok(SocketAddr::V4(v4)),
+            SocketAddr::V6(_) => Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "IPv4-bound UDP socket cannot reach pure IPv6 target",
+            )),
         }
     }
-    target
+}
+
+fn wire_addr_for_socket(local: SocketAddr, target: SocketAddr) -> SocketAddr {
+    try_wire_addr_for_socket(local, target).unwrap_or_else(|_| canonical_addr(target))
 }
 
 /// Is `addr` within the RFC 2544 `198.18.0.0/15` virtual relay peer block?
@@ -234,6 +254,16 @@ impl MuxUdpSocket {
         self.local
     }
 
+    /// True if this socket is bound to an IPv6 address (dual-stack `[::]` or specific IPv6).
+    pub fn supports_ipv6(&self) -> bool {
+        self.local.is_ipv6()
+    }
+
+    /// True if `target` is reachable by address family from this socket.
+    pub fn can_reach(&self, target: SocketAddr) -> bool {
+        try_wire_addr_for_socket(self.local, target).is_ok()
+    }
+
     /// Build a host `quinn::Endpoint` backed by this `MuxUdpSocket`.
     pub fn server_endpoint(self: &Arc<Self>, id: &Identity) -> Result<Endpoint> {
         let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(crate::tls::server_crypto(id)?)
@@ -267,7 +297,7 @@ impl MuxUdpSocket {
 
     /// Send a raw `0x19 'NYA'` signaling or P2P probe packet from the same UDP port as QUIC.
     pub async fn send_signal(&self, bytes: &[u8], target: SocketAddr) -> io::Result<()> {
-        let dst = wire_addr_for_socket(self.local, target);
+        let dst = try_wire_addr_for_socket(self.local, target)?;
         self.sock.send_to(bytes, dst).await.map(|_| ())
     }
 
@@ -533,7 +563,7 @@ impl AsyncUdpSocket for MuxUdpSocket {
         }
 
         // Fast path: direct / hole-punched QUIC packet (0-byte header overhead).
-        let dst = wire_addr_for_socket(self.local, t.destination);
+        let dst = try_wire_addr_for_socket(self.local, t.destination)?;
         let mut first = true;
         for chunk in t.contents.chunks(seg) {
             match self.sock.try_send_to(chunk, dst) {
@@ -627,10 +657,20 @@ impl AsyncUdpSocket for MuxUdpSocket {
                         continue;
                     }
                     // Branch 3: Standard QUIC packet (`0x40..=0xFF`) -> pass straight to `quinn`.
+                    let wire_peer = match peer {
+                        SocketAddr::V6(mut v6)
+                            if v6.ip().to_ipv4_mapped().is_none()
+                                && (v6.ip().segments()[0] & 0xffc0) != 0xfe80 =>
+                        {
+                            v6.set_scope_id(0);
+                            SocketAddr::V6(v6)
+                        }
+                        other => other,
+                    };
                     let len = pkt.len().min(bufs[n].len());
                     bufs[n][..len].copy_from_slice(&pkt[..len]);
                     meta[n] = RecvMeta {
-                        addr: peer,
+                        addr: wire_peer,
                         len,
                         stride: len,
                         ecn: None,
@@ -668,5 +708,51 @@ impl AsyncUdpSocket for MuxUdpSocket {
         // and prepends a 9-byte `0x1A` header on relayed packets. Returning `true` disables
         // `quinn` PMTUD probes up to 1452 bytes that would otherwise silently IP-fragment.
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dual_stack_and_ipv4_wire_addr_normalization() {
+        let mapped: SocketAddr = "[::ffff:127.0.0.1]:47100".parse().unwrap();
+        let plain_v4: SocketAddr = "127.0.0.1:47100".parse().unwrap();
+        let global_v6: SocketAddr = "[240e:3b0:1234::1]:47100".parse().unwrap();
+
+        assert_eq!(canonical_addr(mapped), plain_v4);
+        assert_eq!(canonical_addr(global_v6), global_v6);
+
+        let mux_v4 = MuxUdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        assert!(!mux_v4.supports_ipv6());
+        assert!(mux_v4.can_reach(plain_v4));
+        assert!(mux_v4.can_reach(mapped));
+        assert!(!mux_v4.can_reach(global_v6));
+
+        // Sending to an IPv4-mapped V6 address from an IPv4 socket must unwrap cleanly without EINVAL!
+        let peer_v4 = MuxUdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let _ep = peer_v4.client_endpoint().unwrap();
+        let peer_mapped = SocketAddr::new(
+            IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+            peer_v4.local_socket_addr().port(),
+        );
+        let mut rx = peer_v4.subscribe_signals();
+        let pkt = nya_relay_proto::encode_direct_frame(&nya_relay_proto::DirectFrame::NatProbe {
+            nonce: [7u8; 12],
+        });
+        mux_v4.send_signal(&pkt, peer_mapped).await.unwrap();
+        let (src, got) = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(src, mux_v4.local_socket_addr());
+        assert_eq!(got, pkt);
+
+        // Sending pure IPv6 on an IPv4-bound socket returns AddrNotAvailable cleanly.
+        assert_eq!(
+            mux_v4.send_signal(&pkt, global_v6).await.unwrap_err().kind(),
+            io::ErrorKind::AddrNotAvailable
+        );
     }
 }

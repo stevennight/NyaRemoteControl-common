@@ -127,21 +127,44 @@ pub async fn connect(
     Ok(conn)
 }
 
-/// Resolve `host`, `host:port`, `ip`, `[v6]:port` to a socket address.
-pub fn resolve(target: &str, default_port: u16) -> Result<SocketAddr> {
+/// Resolve `host`, `host:port`, `ip`, `[v6]`, `[v6]:port` to all matching socket addresses.
+pub fn resolve_all(target: &str, default_port: u16) -> Result<Vec<SocketAddr>> {
     use std::net::ToSocketAddrs;
-    if let Ok(a) = target.parse::<SocketAddr>() {
-        return Ok(a);
+    let s = target.trim();
+    if let Ok(a) = s.parse::<SocketAddr>() {
+        return Ok(vec![a]);
     }
-    if let Ok(ip) = target.parse::<std::net::IpAddr>() {
-        return Ok(SocketAddr::new(ip, default_port));
+    if let Ok(ip) = s.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, default_port)]);
     }
-    let with_port = if target.contains(':') { target.to_owned() } else { format!("{target}:{default_port}") };
-    with_port
+    let with_port = nya_relay_proto::with_default_port(s, default_port);
+    let addrs: Vec<SocketAddr> = with_port
         .to_socket_addrs()
         .with_context(|| format!("解析地址 {target}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(anyhow!("地址 {target} 没有解析结果"));
+    }
+    Ok(addrs)
+}
+
+/// Resolve `host`, `host:port`, `ip`, `[v6]:port` to a socket address.
+pub fn resolve(target: &str, default_port: u16) -> Result<SocketAddr> {
+    resolve_all(target, default_port)?
+        .into_iter()
         .next()
         .ok_or_else(|| anyhow!("地址 {target} 没有解析结果"))
+}
+
+/// Resolve a `nya-relay` server address preferring IPv4 (`A`) over IPv6 (`AAAA`) when dual-stack
+/// DNS records exist, avoiding cross-family STUN `observed_addr` mismatches and reaching default
+/// `0.0.0.0:47110` relay listeners behind dual-stack domains (falls back to IPv6 for IPv6-only nodes).
+pub fn resolve_prefer_ipv4(target: &str, default_port: u16) -> Result<SocketAddr> {
+    let addrs = resolve_all(target, default_port)?;
+    if let Some(&v4) = addrs.iter().find(|a| a.is_ipv4()) {
+        return Ok(v4);
+    }
+    Ok(addrs[0])
 }
 
 #[cfg(test)]
@@ -193,5 +216,7 @@ mod tests {
         assert_eq!(resolve("10.0.0.2", 47100).unwrap(), "10.0.0.2:47100".parse().unwrap());
         assert_eq!(resolve("10.0.0.2:5000", 47100).unwrap(), "10.0.0.2:5000".parse().unwrap());
         assert_eq!(resolve("[::1]:5000", 47100).unwrap(), "[::1]:5000".parse().unwrap());
+        assert_eq!(resolve("[::1]", 47100).unwrap(), "[::1]:47100".parse().unwrap());
+        assert_eq!(resolve("::1", 47100).unwrap(), "[::1]:47100".parse().unwrap());
     }
 }
