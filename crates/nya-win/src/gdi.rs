@@ -173,7 +173,16 @@ unsafe fn dib_rows(b: HBITMAP, w: u32, h: u32, bpp: u16) -> Option<(Vec<u8>, usi
     let dc = GetDC(HWND::default());
     let lines = GetDIBits(dc, b, 0, h, Some(buf.as_mut_ptr() as *mut c_void), &mut info as *mut Info as *mut BITMAPINFO, DIB_RGB_COLORS);
     ReleaseDC(HWND::default(), dc);
-    (lines == h as i32).then_some((buf, pitch))
+    if lines != h as i32 {
+        return None;
+    }
+    // Normalise 1-bpp bitmaps whose colour table maps bit 0 to white and bit 1 to black.
+    if bpp == 1 && (info.colors[0] & 0x00FF_FFFF) > (info.colors[1] & 0x00FF_FFFF) {
+        for byte in &mut buf {
+            *byte = !*byte;
+        }
+    }
+    Some((buf, pitch))
 }
 
 unsafe fn shape_from_icon(ii: &ICONINFO) -> Option<CursorShape> {

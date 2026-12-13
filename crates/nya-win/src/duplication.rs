@@ -200,10 +200,14 @@ const SHAPE_MONOCHROME: u32 = 1;
 const SHAPE_COLOR: u32 = 2;
 const SHAPE_MASKED_COLOR: u32 = 4;
 
-/// Convert a DXGI pointer shape to straight RGBA. XOR ("invert screen")
-/// pixels cannot be expressed in RGBA: they are drawn black with a white
-/// halo, so inverting cursors (the text I-beam) stay visible on dark
-/// backgrounds too.
+/// Convert a DXGI pointer shape to straight RGBA.
+///
+/// Thin XOR ("invert screen") strokes such as the text I-beam are drawn black
+/// with a white halo so they stay visible on dark backgrounds. Filled XOR
+/// shapes (such as legacy/Chromium grabbing-hand or Windows Inverted cursors,
+/// or XOR interiors enclosed by an opaque dark outline) keep their XOR RGB fill
+/// (white in monochrome) with a black outline halo so the interior does not
+/// collapse into an inverted black blotch.
 pub fn convert_pointer_shape(info: &DXGI_OUTDUPL_POINTER_SHAPE_INFO, buf: &[u8]) -> Option<CursorShape> {
     let pitch = info.Pitch as usize;
     let (w, h) = match info.Type {
@@ -213,22 +217,24 @@ pub fn convert_pointer_shape(info: &DXGI_OUTDUPL_POINTER_SHAPE_INFO, buf: &[u8])
     if w == 0 || h == 0 {
         return None;
     }
-    let mut rgba = vec![0u8; (w * h * 4) as usize];
-    let mut invert = vec![false; (w * h) as usize];
-    for y in 0..h as usize {
-        for x in 0..w as usize {
-            let o = (y * w as usize + x) * 4;
+    let (wu, hu) = (w as usize, h as usize);
+    let mut rgba = vec![0u8; wu * hu * 4];
+    let mut invert: Vec<Option<[u8; 3]>> = vec![None; wu * hu];
+    for y in 0..hu {
+        for x in 0..wu {
+            let idx = y * wu + x;
+            let o = idx * 4;
             let px: [u8; 4] = match info.Type {
                 SHAPE_MONOCHROME => {
                     let bit = 0x80u8 >> (x % 8);
                     let and = buf.get(y * pitch + x / 8)? & bit != 0;
-                    let xor = buf.get((y + h as usize) * pitch + x / 8)? & bit != 0;
+                    let xor = buf.get((y + hu) * pitch + x / 8)? & bit != 0;
                     match (and, xor) {
                         (false, false) => [0, 0, 0, 255],
                         (false, true) => [255, 255, 255, 255],
                         (true, false) => [0, 0, 0, 0],
                         (true, true) => {
-                            invert[y * w as usize + x] = true;
+                            invert[idx] = Some([255, 255, 255]);
                             [0, 0, 0, 255]
                         }
                     }
@@ -241,10 +247,22 @@ pub fn convert_pointer_shape(info: &DXGI_OUTDUPL_POINTER_SHAPE_INFO, buf: &[u8])
                     let s = buf.get(y * pitch + x * 4..y * pitch + x * 4 + 4)?;
                     if s[3] == 0 {
                         [s[2], s[1], s[0], 255]
+                    } else if s[3] < 0xFF {
+                        // DPI-scaled / anti-aliased mask transition between 0 (opaque)
+                        // and 0xFF (masked): convert to smooth straight-alpha RGBA
+                        // instead of misclassifying edge pixels as XOR-invert black.
+                        let a = 255 - s[3];
+                        let (mut r, mut g, mut b) = (s[2], s[1], s[0]);
+                        if r.max(g).max(b) <= a && a > 0 {
+                            r = ((r as u16 * 255 + (a as u16 / 2)) / a as u16).min(255) as u8;
+                            g = ((g as u16 * 255 + (a as u16 / 2)) / a as u16).min(255) as u8;
+                            b = ((b as u16 * 255 + (a as u16 / 2)) / a as u16).min(255) as u8;
+                        }
+                        [r, g, b, a]
                     } else if s[0] == 0 && s[1] == 0 && s[2] == 0 {
                         [0, 0, 0, 0]
                     } else {
-                        invert[y * w as usize + x] = true;
+                        invert[idx] = Some([s[2], s[1], s[0]]);
                         [0, 0, 0, 255]
                     }
                 }
@@ -253,7 +271,34 @@ pub fn convert_pointer_shape(info: &DXGI_OUTDUPL_POINTER_SHAPE_INFO, buf: &[u8])
             rgba[o..o + 4].copy_from_slice(&px);
         }
     }
-    halo(&mut rgba, &invert, w as usize, h as usize);
+
+    if info.Type == SHAPE_COLOR
+        && rgba.chunks_exact(4).all(|p| p[3] == 0)
+        && rgba.chunks_exact(4).any(|p| p[0] != 0 || p[1] != 0 || p[2] != 0)
+    {
+        for p in rgba.chunks_exact_mut(4) {
+            if p[0] != 0 || p[1] != 0 || p[2] != 0 {
+                p[3] = 255;
+            }
+        }
+    }
+
+    if invert.iter().any(|v| v.is_some()) {
+        let filled_xor = has_filled_invert_region(&invert, wu, hu)
+            || invert_touches_dark_outline(&rgba, &invert, wu, hu);
+        if filled_xor {
+            for (idx, inv) in invert.iter().enumerate() {
+                if let Some([r, g, b]) = *inv {
+                    let o = idx * 4;
+                    rgba[o..o + 4].copy_from_slice(&[r, g, b, 255]);
+                }
+            }
+            halo(&mut rgba, &invert, wu, hu, [0, 0, 0, 255]);
+        } else {
+            halo(&mut rgba, &invert, wu, hu, [255, 255, 255, 255]);
+        }
+    }
+
     Some(CursorShape {
         width: w,
         height: h,
@@ -264,11 +309,56 @@ pub fn convert_pointer_shape(info: &DXGI_OUTDUPL_POINTER_SHAPE_INFO, buf: &[u8])
     })
 }
 
-/// Turn transparent pixels next to an inverting pixel white.
-fn halo(rgba: &mut [u8], invert: &[bool], w: usize, h: usize) {
-    if !invert.contains(&true) {
-        return;
+/// True when the XOR mask contains at least one solid 4x4 block (a filled shape
+/// such as a hand palm or arrow body, rather than a 1–3 px I-beam/crosshair).
+fn has_filled_invert_region(invert: &[Option<[u8; 3]>], w: usize, h: usize) -> bool {
+    if w < 4 || h < 4 {
+        return false;
     }
+    for y in 0..=h - 4 {
+        for x in 0..=w - 4 {
+            if (0..4).all(|dy| (0..4).all(|dx| invert[(y + dy) * w + (x + dx)].is_some())) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True when an XOR pixel directly neighbors a non-XOR opaque dark pixel
+/// (i.e. the cursor already drew a dark outline around an XOR interior).
+fn invert_touches_dark_outline(
+    rgba: &[u8],
+    invert: &[Option<[u8; 3]>],
+    w: usize,
+    h: usize,
+) -> bool {
+    for y in 0..h {
+        for x in 0..w {
+            if invert[y * w + x].is_none() {
+                continue;
+            }
+            for ny in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+                for nx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                    let nidx = ny * w + nx;
+                    if invert[nidx].is_some() {
+                        continue;
+                    }
+                    let o = nidx * 4;
+                    if rgba[o + 3] >= 200
+                        && (rgba[o] as u16 + rgba[o + 1] as u16 + rgba[o + 2] as u16) < 128
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Turn transparent pixels next to an inverting pixel into `outline` colour.
+fn halo(rgba: &mut [u8], invert: &[Option<[u8; 3]>], w: usize, h: usize, outline: [u8; 4]) {
     for y in 0..h {
         for x in 0..w {
             let o = (y * w + x) * 4;
@@ -276,9 +366,9 @@ fn halo(rgba: &mut [u8], invert: &[bool], w: usize, h: usize) {
                 continue;
             }
             let near = (y.saturating_sub(1)..=(y + 1).min(h - 1))
-                .any(|ny| (x.saturating_sub(1)..=(x + 1).min(w - 1)).any(|nx| invert[ny * w + nx]));
+                .any(|ny| (x.saturating_sub(1)..=(x + 1).min(w - 1)).any(|nx| invert[ny * w + nx].is_some()));
             if near {
-                rgba[o..o + 4].copy_from_slice(&[255, 255, 255, 255]);
+                rgba[o..o + 4].copy_from_slice(&outline);
             }
         }
     }
@@ -341,5 +431,51 @@ mod tests {
         };
         let s = convert_pointer_shape(&info, &[1, 2, 3, 4]).unwrap();
         assert_eq!(s.rgba, vec![3, 2, 1, 4]);
+    }
+
+    #[test]
+    fn filled_xor_shape_renders_white_with_black_outline() {
+        // 6x6 masked-color shape with a 4x4 XOR-white interior (like a filled grabbing hand).
+        let (w, h) = (6usize, 6usize);
+        let mut buf = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let o = (y * w + x) * 4;
+                if (1..=4).contains(&x) && (1..=4).contains(&y) {
+                    buf[o..o + 4].copy_from_slice(&[240, 240, 240, 0xFF]);
+                } else {
+                    buf[o..o + 4].copy_from_slice(&[0, 0, 0, 0xFF]);
+                }
+            }
+        }
+        let info = DXGI_OUTDUPL_POINTER_SHAPE_INFO {
+            Type: SHAPE_MASKED_COLOR,
+            Width: w as u32,
+            Height: h as u32,
+            Pitch: (w * 4) as u32,
+            HotSpot: POINT::default(),
+        };
+        let s = convert_pointer_shape(&info, &buf).unwrap();
+        // Center pixel keeps its light fill instead of collapsing to black.
+        let center = (2 * w + 2) * 4;
+        assert_eq!(&s.rgba[center..center + 4], &[240, 240, 240, 255]);
+        // Outer border pixel gets a crisp black halo.
+        let border = (0 * w + 2) * 4;
+        assert_eq!(&s.rgba[border..border + 4], &[0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn masked_color_interpolated_alpha_stays_smooth() {
+        let info = DXGI_OUTDUPL_POINTER_SHAPE_INFO {
+            Type: SHAPE_MASKED_COLOR,
+            Width: 1,
+            Height: 1,
+            Pitch: 4,
+            HotSpot: POINT::default(),
+        };
+        // Premultiplied 50%-masked white edge pixel: BGRA = [120, 120, 120, 128] -> alpha = 127.
+        let s = convert_pointer_shape(&info, &[120, 120, 120, 128]).unwrap();
+        assert_eq!(s.rgba[3], 127);
+        assert!(s.rgba[0] >= 238 && s.rgba[1] >= 238 && s.rgba[2] >= 238);
     }
 }
