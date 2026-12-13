@@ -20,16 +20,23 @@ pub fn transport_config() -> TransportConfig {
     let mut mtud = quinn::MtuDiscoveryConfig::default();
     mtud.upper_bound(1380);
     t.mtu_discovery_config(Some(mtud));
+    // Use BBR instead of loss-based Cubic so 0.5%–3% cross-ISP P2P UDP micro-loss does not
+    // collapse cwnd to 2–3 Mbps and cause multi-second slow-motion frame queueing.
+    let mut bbr = quinn::congestion::BbrConfig::default();
+    bbr.initial_window(32 * 1200);
+    t.congestion_controller_factory(Arc::new(bbr));
     t.max_concurrent_uni_streams(VarInt::from_u32(64));
     // USB tunnels and folder requests (one stream each, several at once).
     t.max_concurrent_bidi_streams(VarInt::from_u32(128));
-    // Large enough for 4K keyframes, small enough to keep queueing latency down.
+    // Large enough for 100+ Mbps BDP & 4K keyframes, tight enough to avoid multi-second
+    // local send-buffer bloat during constrained P2P animations.
     t.stream_receive_window(VarInt::from_u32(16 << 20));
     t.receive_window(VarInt::from_u32(32 << 20));
-    t.send_window(4 << 20);
-    // Video datagrams (FEATURE_VIDEO_DATAGRAM): a keyframe arrives as one burst.
-    t.datagram_receive_buffer_size(Some(8 << 20));
-    t.datagram_send_buffer_size(2 << 20);
+    t.send_window(1536 << 10);
+    // Video datagrams (FEATURE_VIDEO_DATAGRAM): fits a 4K keyframe + FEC shards without
+    // buffering multiple seconds of stale frames.
+    t.datagram_receive_buffer_size(Some(4 << 20));
+    t.datagram_send_buffer_size(384 << 10);
     t
 }
 
