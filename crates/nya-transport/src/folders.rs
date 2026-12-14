@@ -136,7 +136,24 @@ fn disk_space(p: &Path) -> Option<(u64, u64)> {
     (ok != 0).then_some((total, avail))
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn disk_space(p: &Path) -> Option<(u64, u64)> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c = CString::new(p.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: a NUL-terminated path and a valid statvfs out pointer.
+    let rc = unsafe { libc::statvfs(c.as_ptr(), &mut st) };
+    if rc != 0 {
+        return None;
+    }
+    let unit = if st.f_frsize > 0 { st.f_frsize as u64 } else { st.f_bsize as u64 };
+    let total = (st.f_blocks as u64).saturating_mul(unit);
+    let avail = (st.f_bavail as u64).saturating_mul(unit);
+    Some((total, avail))
+}
+
+#[cfg(all(not(windows), not(unix)))]
 fn disk_space(_: &Path) -> Option<(u64, u64)> {
     None
 }
@@ -360,6 +377,10 @@ mod tests {
         assert!(r.entries.iter().all(|e| e.attr.unwrap().dir));
         assert!(s.serve(&req("/", Op::Stat(pb::FsStat {}))).attr.unwrap().dir);
         assert_eq!(error(&s.serve(&req("/x", Op::Create(pb::FsCreate::default())))), FsError::FsNotFound);
+        let vol = s.serve(&req("/", Op::Volume(pb::FsVolume {})));
+        assert_eq!(error(&vol), FsError::FsOk);
+        assert!(vol.total_bytes > 0, "volume should report real disk capacity");
+        assert!(vol.free_bytes > 0, "volume should report real free space");
         let _ = fs::remove_dir_all(dir);
     }
 
