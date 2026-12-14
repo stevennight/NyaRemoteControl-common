@@ -54,6 +54,39 @@ const RESTART_BEHIND: u32 = 50;
 /// sender paused (nothing was playing), not that the network held it back.
 const PAUSE_US: u64 = 50_000;
 
+/// Length of micro-fade (in frames, 2 ms at 48 kHz) used to avoid clicks on
+/// concealment, overflow skips, and underrun recovery.
+const FADE_FRAMES: usize = 96;
+
+/// Smooth soft-limiter for float32 audio samples. Leaves `|x| <= 0.95` bit-exact
+/// untouched and smoothly compresses peaks above 0.95 into `(-1.0, 1.0)` so
+/// Opus inter-sample peaks and cubic resampling overshoot never hard-clip at
+/// the DAC.
+#[inline]
+pub fn soft_limit(x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    const KNEE: f32 = 0.95;
+    const HEADROOM: f32 = 1.0 - KNEE;
+    let ax = x.abs();
+    if ax <= KNEE {
+        x
+    } else {
+        let excess = (ax - KNEE) / HEADROOM;
+        let limited = KNEE + HEADROOM * excess.tanh();
+        x.signum() * limited
+    }
+}
+
+/// Apply [`soft_limit`] in-place to a slice of samples.
+#[inline]
+pub fn soft_limit_slice(samples: &mut [f32]) {
+    for s in samples.iter_mut() {
+        *s = soft_limit(*s);
+    }
+}
+
 /// Numbers for the statistics panel.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct JitterStats {
@@ -99,6 +132,9 @@ pub struct JitterBuffer {
     last_pull_us: Option<u64>,
     correcting: bool,
     speed: f64,
+    /// Fade-in remaining (in frames) applied on the next pulled frames after
+    /// an underrun recovery so playback resumes without a pop.
+    fade_in_rem: usize,
     scratch: Vec<f32>,
     stats: JitterStats,
 }
@@ -129,6 +165,7 @@ impl JitterBuffer {
             last_pull_us: None,
             correcting: false,
             speed: 1.0,
+            fade_in_rem: 0,
             scratch: Vec::new(),
             stats: JitterStats::default(),
         }
@@ -194,7 +231,26 @@ impl JitterBuffer {
             } else if gap > 0 {
                 self.media_us += gap as u64 * packet_us;
                 if gap <= MAX_CONCEAL_PACKETS && self.playing {
+                    // Fade out the tail of the previous audio into silence and
+                    // fade in the newly arrived packet so packet loss doesn't pop.
+                    let tail_frames = (self.buf.len() / CHANNELS).min(FADE_FRAMES);
+                    if tail_frames > 0 {
+                        let start = self.buf.len() - tail_frames * CHANNELS;
+                        for f in 0..tail_frames {
+                            let g = 1.0 - (f + 1) as f32 / (tail_frames + 1) as f32;
+                            for c in 0..CHANNELS {
+                                self.buf[start + f * CHANNELS + c] *= g;
+                            }
+                        }
+                    }
                     self.buf.extend(std::iter::repeat(0.0).take(gap as usize * frames * CHANNELS));
+                    let head_frames = frames.min(FADE_FRAMES);
+                    for f in 0..head_frames {
+                        let g = (f + 1) as f32 / (head_frames + 1) as f32;
+                        for c in 0..CHANNELS {
+                            self.scratch[f * CHANNELS + c] *= g;
+                        }
+                    }
                     self.stats.concealed_ms += gap * packet_us as u32 / 1000;
                 }
             }
@@ -245,10 +301,24 @@ impl JitterBuffer {
             self.playing = true;
             self.level_ms = self.buffered_ms();
             self.stop_correcting();
+            if self.stats.underruns > 0 {
+                self.fade_in_rem = FADE_FRAMES;
+            }
         }
         if self.buffered_ms() > self.target_ms + OVERFLOW_MS {
             let excess = self.buffered_ms() - self.target_ms;
+            let pre_sample = self.prev;
             self.skip((excess * FRAMES_PER_MS) as usize);
+            // Smoothly blend from the last played sample into the post-skip
+            // waveform so overflow trimming doesn't click.
+            let blend_frames = (self.buf.len() / CHANNELS).min(FADE_FRAMES);
+            for f in 0..blend_frames {
+                let g = (f + 1) as f32 / (blend_frames + 1) as f32;
+                for c in 0..CHANNELS {
+                    let idx = f * CHANNELS + c;
+                    self.buf[idx] = pre_sample[c] * (1.0 - g) + self.buf[idx] * g;
+                }
+            }
             self.stats.dropped_ms += excess as u32;
             self.level_ms = self.buffered_ms();
         }
@@ -265,7 +335,19 @@ impl JitterBuffer {
             self.speed = 1.0 + (err * SPEED_PER_MS).clamp(-MAX_SPEED_DEV, MAX_SPEED_DEV);
         }
 
+        let start_len = out.len();
         let n = self.resample(max_frames, out);
+        if self.fade_in_rem > 0 && n > 0 {
+            let apply = n.min(self.fade_in_rem);
+            let done = FADE_FRAMES - self.fade_in_rem;
+            for f in 0..apply {
+                let g = (done + f + 1) as f32 / (FADE_FRAMES + 1) as f32;
+                for c in 0..CHANNELS {
+                    out[start_len + f * CHANNELS + c] *= g;
+                }
+            }
+            self.fade_in_rem -= apply;
+        }
         if n == 0 && max_frames > 0 && device_queued == 0 {
             self.playing = false;
             self.stats.underruns += 1;

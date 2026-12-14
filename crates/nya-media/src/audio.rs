@@ -78,7 +78,10 @@ impl OpusEncoder {
         unsafe {
             let f = self.frame.0;
             check(ff::av_frame_make_writable(f), "av_frame_make_writable")?;
-            ptr::copy_nonoverlapping(pcm.as_ptr(), (*f).data[0] as *mut f32, pcm.len());
+            let dst = std::slice::from_raw_parts_mut((*f).data[0] as *mut f32, pcm.len());
+            for (d, &s) in dst.iter_mut().zip(pcm.iter()) {
+                *d = nya_jitter::soft_limit(s);
+            }
             (*f).pts = self.pts;
             self.pts += self.frame_size as i64;
             check(ff::avcodec_send_frame(self.ctx, f), "opus send_frame")?;

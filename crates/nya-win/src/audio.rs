@@ -211,6 +211,7 @@ fn process_loopback_client(pid: u32) -> Result<IAudioClient> {
 pub struct LoopbackCapture {
     client: IAudioClient,
     capture: IAudioCaptureClient,
+    event: Option<windows::Win32::Foundation::HANDLE>,
 }
 
 // COM objects are created in the MTA; the capture is used by one thread.
@@ -222,7 +223,7 @@ impl LoopbackCapture {
         let client = open_client(eRender, AUDCLNT_STREAMFLAGS_LOOPBACK, 2_000_000)?;
         let capture: IAudioCaptureClient = unsafe { client.GetService()? };
         unsafe { client.Start()? };
-        Ok(Self { client, capture })
+        Ok(Self { client, capture, event: None })
     }
 
     /// Everything the system plays except audio rendered by process `pid` and
@@ -232,11 +233,14 @@ impl LoopbackCapture {
     pub fn excluding_process(pid: u32) -> Result<Self> {
         let client = process_loopback_client(pid)?;
         let fmt = float_format();
-        unsafe {
+        let event = unsafe {
             client
                 .Initialize(
                     AUDCLNT_SHAREMODE_SHARED,
-                    AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+                    AUDCLNT_STREAMFLAGS_LOOPBACK
+                        | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
                     2_000_000,
                     0,
                     &fmt,
@@ -245,11 +249,15 @@ impl LoopbackCapture {
                 .context("IAudioClient::Initialize (process loopback)")?;
             // Event mode is required here; the event is never waited on, `read` polls.
             let event = windows::Win32::System::Threading::CreateEventW(None, false, false, None)?;
-            client.SetEventHandle(event)?;
-        }
+            if let Err(e) = client.SetEventHandle(event) {
+                let _ = windows::Win32::Foundation::CloseHandle(event);
+                return Err(e.into());
+            }
+            event
+        };
         let capture: IAudioCaptureClient = unsafe { client.GetService()? };
         unsafe { client.Start()? };
-        Ok(Self { client, capture })
+        Ok(Self { client, capture, event: Some(event) })
     }
 
     /// The default recording device (microphone) instead of the loopback.
@@ -257,7 +265,7 @@ impl LoopbackCapture {
         let client = open_client(eCapture, 0, 400_000)?;
         let capture: IAudioCaptureClient = unsafe { client.GetService()? };
         unsafe { client.Start()? };
-        Ok(Self { client, capture })
+        Ok(Self { client, capture, event: None })
     }
 
     /// Append all available interleaved stereo samples to `out`.
@@ -288,6 +296,9 @@ impl Drop for LoopbackCapture {
     fn drop(&mut self) {
         unsafe {
             let _ = self.client.Stop();
+            if let Some(ev) = self.event.take() {
+                let _ = windows::Win32::Foundation::CloseHandle(ev);
+            }
         }
     }
 }
