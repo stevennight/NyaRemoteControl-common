@@ -1,5 +1,6 @@
 <script lang="ts">
   import Icon from '../lib/Icon.svelte';
+  import Seg from '../lib/Seg.svelte';
   import Switch from '../lib/Switch.svelte';
   import UpdateCard from '../lib/UpdateCard.svelte';
   import { call, errorText } from '../lib/ipc';
@@ -74,6 +75,14 @@
   async function setTray(on: boolean) {
     try {
       onsaved(await call<ClientState>('set_close_to_tray', { on }));
+    } catch (e) {
+      toast(errorText(e), 'error');
+    }
+  }
+
+  async function setTabbedSessions(on: boolean) {
+    try {
+      onsaved(await call<ClientState>('set_tabbed_sessions', { on }));
     } catch (e) {
       toast(errorText(e), 'error');
     }
@@ -175,6 +184,20 @@
     <div class="field">
       <div class="text"><b>启动时检查新版本</b><span>从 GitHub 查看是否有新版本；是否安装由你决定</span></div>
       <Switch bind:checked={() => cs.check_updates, (v) => setCheck(v)} label="启动时检查新版本" />
+    </div>
+    <div class="field">
+      <div class="text">
+        <b>多台设备同时连接的窗口方式</b>
+        <span>{cs.platform === 'macos' ? '独立多窗口可跨屏并排（仍可随时通过“窗口 → 合并所有窗口”使用原生标签页）；选“合并为标签页”则新连接自动并入同一远程窗口标签栏' : '独立多窗口可跨屏并排；选“合并为标签页”则在同一个远程窗口内通过标签切换多台设备（连接中也可随时拆分/合并）'}</span>
+      </div>
+      <Seg
+        bind:value={() => cs.tabbed_sessions ?? false, (v) => setTabbedSessions(v)}
+        label="多台设备同时连接的窗口方式"
+        options={[
+          { value: false, label: '独立多窗口' },
+          { value: true, label: '合并为标签页' },
+        ]}
+      />
     </div>
     <div class="field">
       <div class="text"><b>关闭窗口时最小化到托盘</b><span>程序在后台继续运行（远程会话、远程控制本机不受影响）；点托盘图标打开，右键“退出”才真正关闭</span></div>

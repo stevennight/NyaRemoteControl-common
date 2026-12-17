@@ -68,6 +68,13 @@ export type Defaults = {
   swap_cmd_ctrl?: boolean;
 };
 
+export type ActiveSession = {
+  id: string;
+  name: string;
+  address: string;
+  path_short?: string;
+};
+
 export type Host = {
   name: string;
   address: string;
@@ -84,6 +91,8 @@ export type Host = {
   fingerprint_short?: string;
   /** Live presence from discovery_key: true = online, false = offline, null/undefined = unknown. */
   online?: boolean | null;
+  /** Currently connected in an active remote session on this client. */
+  connected?: boolean;
 };
 
 export type ClientState = {
@@ -99,6 +108,10 @@ export type ClientState = {
   close_to_tray: boolean;
   /** Starts with Windows (this user's sign-in), into the tray. */
   autostart: boolean;
+  /** Open multiple simultaneous remote sessions merged into tabs instead of separate windows. */
+  tabbed_sessions?: boolean;
+  /** Active remote sessions currently running in this client process. */
+  active_sessions?: ActiveSession[];
   update: UpdateInfo;
   /** Hardware decoding summary of this computer. */
   decode: string;

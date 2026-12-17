@@ -9,7 +9,8 @@ const state: ClientState = {
   computer: 'DESKTOP-DEV',
   client_name: '',
   computer_name: 'DESKTOP-DEV',
-  check_updates: true, close_to_tray: true, autostart: false,
+  check_updates: true, close_to_tray: true, autostart: false, tabbed_sessions: false,
+  active_sessions: [],
   update: { state: 'available', current: '0.2.0', latest: '0.2.1', notes: '- 修复：……\n- 新增：自动更新', page: 'https://github.com/stevennight/NyaRemoteControl-windows/releases/tag/v0.7.1', progress: 0, message: '', checked_unix: now - 60 },
   decode: '硬件解码：不可用（软件解码）',
   hosts: [
@@ -109,6 +110,17 @@ export const mock: Mock = async (cmd, args, emit) => {
       return clone();
     case 'set_autostart':
       state.autostart = args.on;
+      return clone();
+    case 'set_tabbed_sessions':
+      state.tabbed_sessions = args.on;
+      return clone();
+    case 'focus_host':
+      return null;
+    case 'disconnect_host':
+      state.active_sessions = (state.active_sessions ?? []).filter((s) => s.address !== args.address && s.id !== args.address);
+      for (const h of state.hosts) {
+        if (h.address === args.address) h.connected = false;
+      }
       return clone();
     case 'set_client_name':
       state.client_name = args.name.trim();

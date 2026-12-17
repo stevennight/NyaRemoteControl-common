@@ -135,6 +135,14 @@
     bitrateMode = d.unlimited_bitrate ? 'unlimited' : d.bitrate_kbps ? 'manual' : 'auto';
     fpsMode = d.max_fps ? 'fixed' : 'auto';
   }
+
+  async function setTabbedSessions(on: boolean) {
+    try {
+      onsaved(await call<ClientState>('set_tabbed_sessions', { on }));
+    } catch (e) {
+      toast(errorText(e), 'error');
+    }
+  }
 </script>
 
 <div class="head">
@@ -203,6 +211,22 @@
       <div class="text"><b>多个显示器的显示方式</b><span>被控端有多个显示器（物理或虚拟）时：在一个窗口里切换，或每个显示器一个窗口同时显示。连接后也可以在工具条的显示器菜单里点“新窗口”</span></div>
       <Seg bind:value={d.multi_window} label="多个显示器的显示方式" options={[{ value: false, label: '一个窗口切换' }, { value: true, label: '每个显示器一个窗口' }]} />
     </div>
+    {#if !host}
+      <div class="field">
+        <div class="text">
+          <b>同时连接多台设备的窗口方式（全局立即生效）</b>
+          <span>{cs.platform === 'macos' ? '独立多窗口可跨屏并排（仍可通过系统“窗口”菜单随时合并标签）；选“合并为标签页”则新连接自动并入同一远程窗口标签栏' : '每台远程设备一个独立窗口，或在同一个远程窗口内以标签页切换（工具条中也可随时拆分/合并）'}</span>
+        </div>
+        <Seg
+          bind:value={() => cs.tabbed_sessions ?? false, (v) => setTabbedSessions(v)}
+          label="同时连接多台设备的窗口方式"
+          options={[
+            { value: false, label: '独立多窗口' },
+            { value: true, label: '合并为标签页' },
+          ]}
+        />
+      </div>
+    {/if}
   </div>
 
   <div class="card group">
