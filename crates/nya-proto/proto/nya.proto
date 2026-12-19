@@ -80,6 +80,7 @@ enum Feature {
   FEATURE_HDR = 20;               // since 1.4: HDR10 video (StreamConfig.hdr, CodecCap.ten_bit)
   FEATURE_TEXT_INPUT = 21;        // since 1.5: InputMsg.text, typed as Unicode on the host (phone keyboards, any language)
   FEATURE_TCP_FILES = 22;         // since 1.6: file transfers over a TLS/TCP connection beside QUIC (FileChannel)
+  FEATURE_IME_CARET = 23;         // since 1.10: CursorMsg.caret reports the host's focused text caret for local IME positioning
 }
 
 // ============================================================================
@@ -610,7 +611,20 @@ message CursorMsg {
   oneof msg {
     CursorShape shape = 1;
     CursorState state = 2;
+    CaretState caret = 3;           // since 1.10 (IME_CARET)
   }
+}
+
+// Focused text-input caret rectangle on the host, normalised to 0..65535
+// across the display of `slot` (same coordinate space as MouseAbs).
+// `visible == false` means no active text caret could be queried on `slot`.
+message CaretState {
+  bool visible = 1;
+  uint32 x = 2;      // left edge, 0..65535
+  uint32 y = 3;      // top edge, 0..65535
+  uint32 width = 4;  // caret/glyph width, 0..65535
+  uint32 height = 5; // line height, 0..65535
+  uint32 slot = 6;   // stream whose display contains the caret
 }
 
 message CursorShape {
