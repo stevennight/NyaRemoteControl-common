@@ -176,6 +176,14 @@ impl Injector {
     /// of the keyboard layout and IME). Line breaks and tabs are typed as the
     /// Enter and Tab keys, which applications treat as keys, not characters.
     pub fn text(&mut self, text: &str) {
+        // A standalone ASCII space sent as text (e.g. from an IME commit or older
+        // client) is injected as a physical Space tap so space-based shortcuts
+        // (media play/pause, page scroll, button activation) still trigger.
+        if text == " " {
+            self.key(0x39, false, true);
+            self.key(0x39, false, false);
+            return;
+        }
         let mut inputs = Vec::new();
         let flush = |inputs: &mut Vec<INPUT>| {
             if !inputs.is_empty() {
