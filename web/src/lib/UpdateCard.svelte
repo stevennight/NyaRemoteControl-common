@@ -1,4 +1,6 @@
 <script lang="ts" module>
+  export type UpdateChannel = 'stable' | 'beta';
+
   /** Update state, as the client (client/src/app/update.rs) and the host (control.proto UpdateStatus) report it. */
   export type UpdateInfo = {
     state: 'idle' | 'checking' | 'up_to_date' | 'available' | 'downloading' | 'installing' | 'failed' | 'unavailable';
@@ -14,12 +16,15 @@
 
 <script lang="ts">
   import Icon from './Icon.svelte';
+  import Seg from './Seg.svelte';
   import { call } from './ipc';
 
   let {
     info,
     current,
     note = '',
+    channel,
+    onchannel,
     oncheck,
     oninstall,
   }: {
@@ -28,6 +33,9 @@
     current: string;
     /** What installing does here (restarts, reconnects…). */
     note?: string;
+    /** Active update channel ('stable' | 'beta'). */
+    channel?: UpdateChannel;
+    onchannel?: (ch: UpdateChannel) => void;
     oncheck: () => void;
     oninstall: () => void;
   } = $props();
@@ -62,6 +70,28 @@
     {:else if s === 'installing'}<span class="chip">正在安装…</span>
     {:else if s === 'failed'}<span class="chip err">出错</span>{/if}
   </div>
+  {#if channel && onchannel}
+    <div class="chan">
+      <span class="chan-label">更新通道</span>
+      <Seg
+        label="更新通道"
+        disabled={busy}
+        bind:value={
+          () => channel,
+          (v) => {
+            if (v !== channel) onchannel(v);
+          }
+        }
+        options={[
+          { value: 'stable' as UpdateChannel, label: '稳定版' },
+          { value: 'beta' as UpdateChannel, label: 'Beta 版', title: '包含预发布测试版与正式版，优先检查最高版本' },
+        ]}
+      />
+      {#if channel === 'beta'}
+        <span class="chan-hint">包含预发布测试版</span>
+      {/if}
+    </div>
+  {/if}
   {#if s === 'downloading'}
     <div class="bar"><i style:width="{info?.progress ?? 0}%"></i></div>
   {/if}
@@ -81,6 +111,9 @@
   h4 { margin: 0 0 8px; font-size: 13px; color: var(--text-3); font-weight: 600; display: flex; align-items: center; gap: 8px; min-height: 28px; }
   h4 .r { margin-left: auto; display: flex; gap: 6px; }
   .line { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 4px 0; color: var(--text-2); }
+  .chan { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 6px 0 2px; color: var(--text-2); }
+  .chan-label { font-size: 13px; color: var(--text-3); }
+  .chan-hint { font-size: 12px; color: var(--text-3); }
   .bar { height: 6px; border-radius: 3px; background: var(--surface-2); overflow: hidden; margin: 8px 0 2px; }
   .bar i { display: block; height: 100%; background: var(--accent); transition: width 0.3s; }
   .msg { font-size: 13px; color: var(--text-2); margin-top: 6px; }

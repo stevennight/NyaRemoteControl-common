@@ -34,7 +34,7 @@ const snap: Snapshot = {
     qr: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 21 21" shape-rendering="crispEdges"><rect width="21" height="21" fill="#fff"/>${Array.from({ length: 441 }, (_, i) => ((i * 7919) % 13 < 6 ? `<rect x="${i % 21}" y="${Math.floor(i / 21)}" width="1" height="1"/>` : '')).join('')}</svg>`,
     addresses: ['frp.example.com:7000', '192.168.1.20:47100', '100.64.0.2:47100'],
   },
-  config: { port: 47100, bind: '::', name: '', encoder: 'auto', office_bitrate_kbps: 0, game_bitrate_kbps: 0, max_fps: 144, audio: true, log_level: 'info', check_updates: true, public_address: 'frp.example.com:7000' },
+  config: { port: 47100, bind: '::', name: '', encoder: 'auto', office_bitrate_kbps: 0, game_bitrate_kbps: 0, max_fps: 144, audio: true, log_level: 'info', check_updates: true, update_channel: 'stable', public_address: 'frp.example.com:7000' },
   encoders: ['auto', 'nvenc', 'qsv', 'amf', 'software'],
   clients: [
     { fingerprint: 'a81c2f0d9e6b4471c0de55aa', name: 'DESKTOP-DEV', paired_at: '2026-09-27 17:05' },

@@ -1,5 +1,6 @@
 // Shapes exchanged with nya-client (client/src/app/launcher.rs).
-import type { UpdateInfo } from '../lib/UpdateCard.svelte';
+import type { UpdateChannel, UpdateInfo } from '../lib/UpdateCard.svelte';
+export type { UpdateChannel };
 
 export type SharedFolder = { path: string; name: string; read_only: boolean };
 
@@ -104,6 +105,8 @@ export type ClientState = {
   computer_name: string;
   /** Look for a new version at start. */
   check_updates: boolean;
+  /** Release channel: 'stable' | 'beta' (defaults to 'beta' on pre-release builds, else 'stable'). */
+  update_channel?: UpdateChannel;
   /** Closing the window keeps the program in the tray. */
   close_to_tray: boolean;
   /** Starts with Windows (this user's sign-in), into the tray. */

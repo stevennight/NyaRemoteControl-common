@@ -5,7 +5,7 @@
   import UpdateCard from '../lib/UpdateCard.svelte';
   import { call, errorText } from '../lib/ipc';
   import { toast } from '../lib/notify.svelte';
-  import type { ClientState, RelayEntry } from './types';
+  import type { ClientState, RelayEntry, UpdateChannel } from './types';
 
   let { cs, onsaved }: { cs: ClientState; onsaved: (s: ClientState) => void } = $props();
   let report = $state('');
@@ -63,6 +63,22 @@
       toast(errorText(e), 'error');
     }
   }
+
+  async function setUpdateChannel(channel: UpdateChannel) {
+    try {
+      onsaved(await call<ClientState>('set_update_channel', { channel }));
+    } catch (e) {
+      toast(errorText(e), 'error');
+    }
+  }
+
+  const activeChannel: UpdateChannel = $derived(
+    cs.update_channel === 'beta' || cs.update_channel === 'stable'
+      ? cs.update_channel
+      : /-[0-9A-Za-z]/.test(cs.version)
+        ? 'beta'
+        : 'stable',
+  );
 
   async function setAutostart(on: boolean) {
     try {
@@ -174,6 +190,8 @@
   <UpdateCard
     info={cs.update}
     current={cs.version}
+    channel={activeChannel}
+    onchannel={setUpdateChannel}
     note={cs.platform === 'macos'
       ? '下载校验后自动在后台静默挂载 DMG 替换应用并重新打开（无需手动拖拽）；正在进行的远程连接会断开，已开启本机远程控制时后台服务会自动重启。'
       : '下载后会请求一次管理员权限，然后程序关闭、安装并自动重新打开；正在进行的远程连接会断开，开启了远程控制时服务会重启约 1 分钟。'}

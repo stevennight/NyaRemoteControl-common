@@ -153,6 +153,20 @@
       <div class="text"><b>服务自动检查新版本</b><span>服务每 12 小时查看一次 GitHub 上的新版本（nya-server status 可见）；安装请到“关于与诊断”</span></div>
       <Switch bind:checked={c.check_updates} label="自动检查新版本" />
     </div>
+    <div class="field">
+      <div class="text"><b>服务更新通道</b><span>稳定版仅检查正式发布；Beta 版同时包含预发布测试版</span></div>
+      <Seg
+        label="服务更新通道"
+        bind:value={
+          () => (c.update_channel === 'beta' ? 'beta' : c.update_channel === 'stable' ? 'stable' : /-[0-9A-Za-z]/.test(snap.version) ? 'beta' : 'stable'),
+          (v) => (c.update_channel = v)
+        }
+        options={[
+          { value: 'stable', label: '稳定版' },
+          { value: 'beta', label: 'Beta 版' },
+        ]}
+      />
+    </div>
   </div>
 
   <div class="card group">

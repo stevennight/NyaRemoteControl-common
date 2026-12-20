@@ -15,6 +15,8 @@ export type Config = {
   log_level: string;
   /** Look for new versions (installing is always the user's choice). */
   check_updates: boolean;
+  /** Release channel: '' (auto) | 'stable' | 'beta'. */
+  update_channel?: string;
   /** Addresses for pairing links besides the local IPs (port forwarding, frp). */
   public_address: string;
   /** macOS host: swap incoming remote Ctrl and Command keys so Windows/phone clients can use Ctrl+C/V. */
